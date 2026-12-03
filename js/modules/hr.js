@@ -23,6 +23,9 @@ const MOTIVATIONAL_QUOTES = [
     "Thành công bắt đầu từ việc bạn có mặt đúng giờ! ⏰"
 ];
 
+// Cố định 1 câu chúc cho mỗi lần mở app để không bị nhảy chữ khi dữ liệu realtime cập nhật
+const SESSION_QUOTE = MOTIVATIONAL_QUOTES[Math.floor(Math.random() * MOTIVATIONAL_QUOTES.length)];
+
 const PENALTY_QUOTES = [
     "Trừ xíu điểm để nhớ nhau hơn. Kéo lại phong độ nha! 🏃‍♂️",
     "Nấm buồn vì bạn tới trễ đó. Lần sau chạy lẹ hơn nghen! 🍄",
@@ -180,7 +183,6 @@ export const HR = {
 
         const listHtml = list.length ? list.map(t => {
             const isDone = t.status === 'DONE'; const emp = employees.find(e=>e._id===t.to); 
-            // KHỬ TRÙNG DỮ LIỆU
             const empName = sanitizeHTML(emp?.name || '...'); 
             const safeTitle = sanitizeHTML(t.title);
             const safeNote = sanitizeHTML(t.note);
@@ -202,6 +204,16 @@ export const HR = {
 
         c.innerHTML = `
         <div class="space-y-4 pb-24">
+            <div class="bg-gradient-to-r from-blue-50 to-cyan-50 p-4 rounded-2xl border border-blue-100 shadow-sm">
+                <div class="flex items-center gap-3">
+                    <div class="text-3xl animate-bounce">☀️</div>
+                    <div>
+                        <div class="text-[10px] text-slate-500 font-bold uppercase tracking-widest mb-0.5">Chào ngày mới, ${sanitizeHTML(user.name)}!</div>
+                        <div class="text-xs font-black text-blue-700 italic">"${SESSION_QUOTE}"</div>
+                    </div>
+                </div>
+            </div>
+
             ${isAdmin ? `
             <div class="bg-white p-4 rounded-2xl shadow-sm border border-blue-100">
                 <h3 class="font-black text-blue-600 text-[10px] uppercase mb-3 tracking-widest">GIAO VIỆC NHANH</h3>
@@ -246,21 +258,8 @@ export const HR = {
         const tasks = Array.isArray(data.tasks) ? data.tasks : []; const employees = (Array.isArray(data.employees) ? data.employees : []).sort((a,b) => (b.score||0) - (a.score||0)); const chats = Array.isArray(data.chat) ? data.chat.sort((a,b)=>b.time-a.time).slice(0,50) : [];
         const pending = tasks.filter(t => t.status === 'PENDING' && ['LEAVE', 'BUY'].includes(t.type)); const top3 = employees.slice(0, 3); const adminEnc = encodeURIComponent(user.name);
 
-        const randomQuote = MOTIVATIONAL_QUOTES[Math.floor(Math.random() * MOTIVATIONAL_QUOTES.length)];
-
         c.innerHTML = `
         <div class="space-y-5 pb-24">
-            
-            <div class="bg-gradient-to-r from-blue-50 to-cyan-50 p-4 rounded-2xl border border-blue-100 shadow-sm">
-                <div class="flex items-center gap-3">
-                    <div class="text-3xl animate-bounce">☀️</div>
-                    <div>
-                        <div class="text-[10px] text-slate-500 font-bold uppercase tracking-widest mb-0.5">Chào ngày mới, ${sanitizeHTML(user.name)}!</div>
-                        <div class="text-xs font-black text-blue-700 italic">"${randomQuote}"</div>
-                    </div>
-                </div>
-            </div>
-
             ${isAdmin && pending.length ? `<div class="bg-red-50 p-3 rounded-2xl border border-red-200"><h3 class="font-bold text-red-600 text-[10px] mb-2 uppercase">CẦN DUYỆT (${pending.length})</h3><div class="space-y-2 max-h-40 overflow-y-auto">${pending.map(t=>{ 
                 const time = new Date(t.time).toLocaleTimeString('vi-VN', {hour:'2-digit', minute:'2-digit'});
                 return `<div id="task-${t.id}" class="bg-white p-2.5 rounded-xl flex justify-between items-center text-xs shadow-sm border border-red-100"><div><span class="text-[9px] bg-slate-100 text-slate-400 px-1 rounded mr-1">${time}</span><b class="text-slate-600">${sanitizeHTML(t.by)}</b>: ${sanitizeHTML(t.title)}</div><div class="flex gap-2"><button onclick="window.HR_Action.approve('${t.id}','${encodeURIComponent(t.title)}','${encodeURIComponent(t.by)}',true)" class="text-green-600 font-black px-2 py-1 bg-green-50 rounded-lg">OK</button><button onclick="window.HR_Action.approve('${t.id}','${encodeURIComponent(t.title)}','${encodeURIComponent(t.by)}',false)" class="text-red-600 font-black px-2 py-1 bg-red-50 rounded-lg">X</button></div></div>`; 
@@ -287,7 +286,6 @@ export const HR = {
                 <div id="chat-list" class="flex-1 overflow-y-auto p-3 space-y-3 flex flex-col-reverse bg-slate-50/50">
                     ${chats.map(m => {
                         const isMe = m.user === user.name; const isSys = m.type === 'NOTIFY';
-                        // KHỬ TRÙNG TIN NHẮN
                         const safeMsg = sanitizeHTML(m.message);
                         const safeUser = sanitizeHTML(m.user);
                         
