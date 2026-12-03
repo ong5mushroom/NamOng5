@@ -22,36 +22,87 @@ const formatMonthLabel = (monthKey) => {
     return `T${m}/${y}`;
 };
 
-const getBaseBatch = (l) => {
+const normalizeBatchKey = (code) => {
+    return String(code || '').toUpperCase().replace(/\s+/g, '').trim() || 'KHONGR0';
+};
+
+const getBaseBatchLabel = (l) => {
     if (l.sourceBatch) return String(l.sourceBatch).toUpperCase().trim();
     const raw = String(l.code || '').toUpperCase().trim();
     if (!raw) return 'KHÔNG RÕ';
-    // Chỉ cắt đúng hậu tố do hệ thống tự tạo: D-dd/mm/yy, TD-dd/mm/yy, HUY-dd/mm/yy
     const cleaned = raw.replace(/(?:TD|HUY|D)-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/, '').trim();
     return cleaned || raw;
 };
 
+const getLogQuality = (l) => {
+    if (l.quality === 'DAT' || l.quality === 'TD' || l.quality === 'HUY') return l.quality;
+    if (l.type === 'DESTROY' || l.to === 'HUY') return 'HUY';
+
+    const codeUpper = String(l.code || '').toUpperCase().trim();
+    if (l.sourceBatch) {
+        const prefix = String(l.sourceBatch).toUpperCase().trim();
+        const suffix = codeUpper.startsWith(prefix) ? codeUpper.slice(prefix.length).trim() : codeUpper;
+        if (/^HUY-/.test(suffix)) return 'HUY';
+        if (/^TD-/.test(suffix)) return 'TD';
+        if (/^D-/.test(suffix)) return 'DAT';
+    }
+
+    if (/HUY-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper)) return 'HUY';
+    if (/TD-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper)) return 'TD';
+    return 'DAT';
+};
+
 const isNuoiSoiLog = (l, houseAId) => {
+    if (!l || l.canceled === true || l.status === 'CANCELED' || l.status === 'DELETED') return false;
+    const codeUpper = String(l.code || '').toUpperCase().trim();
+    const hasNuoiSoiMeta = Boolean(l.rackId) || Boolean(l.sourceBatch);
+
     if (l.type === 'IMPORT') {
-        return !houseAId || l.to === houseAId || l.to === 'KHO_TONG' || Boolean(l.rackId);
+        if (hasNuoiSoiMeta || l.to === 'KHO_TONG') return true;
+        return houseAId ? l.to === houseAId : true;
     }
+
     if (l.type === 'DESTROY' || l.to === 'HUY') {
-        return true;
+        if (hasNuoiSoiMeta || l.from === 'KHO_TONG') return true;
+        if (houseAId) {
+            if (l.from) return l.from === houseAId;
+            return /HUY-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper);
+        }
+        return !l.from || /HUY-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper);
     }
+
     if (l.type === 'EXPORT') {
-        return !houseAId || l.from === houseAId || l.from === 'KHO_TONG' || Boolean(l.rackId) || Boolean(l.sourceBatch);
+        if (hasNuoiSoiMeta || l.from === 'KHO_TONG') return true;
+        return houseAId ? l.from === houseAId : /(?:TD|D)-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper);
     }
+
     return false;
 };
 
-const buildNuoiSoiStats = (supplies, houseAId) => {
+const buildNuoiSoiStats = (supplies, racks, houseAId) => {
     const validLogs = supplies.filter(l => isNuoiSoiLog(l, houseAId));
-    const batchMap = {};
+    const rackStockByKey = {};
 
-    const ensureBatch = (bCode) => {
-        if (!batchMap[bCode]) {
-            batchMap[bCode] = {
-                code: bCode,
+    // Gom tồn thực tế đang còn trên các giàn nuôi sợi theo từng mã lô
+    (Array.isArray(racks) ? racks : []).forEach(r => {
+        const bMap = { ...(r.batches || {}) };
+        if (r.batch && r.qty) bMap[r.batch] = (bMap[r.batch] || 0) + Number(r.qty);
+        Object.entries(bMap).forEach(([code, q]) => {
+            const qty = Number(q) || 0;
+            if (qty > 0) {
+                const key = normalizeBatchKey(code);
+                rackStockByKey[key] = (rackStockByKey[key] || 0) + qty;
+            }
+        });
+    });
+
+    const batchMap = {};
+    const ensureBatch = (rawLabel) => {
+        const key = normalizeBatchKey(rawLabel);
+        if (!batchMap[key]) {
+            batchMap[key] = {
+                key,
+                code: rawLabel,
                 importQty: 0,
                 inocDate: '',
                 firstImportTime: null,
@@ -61,40 +112,36 @@ const buildNuoiSoiStats = (supplies, houseAId) => {
                 nhiem: 0
             };
         }
-        return batchMap[bCode];
+        return batchMap[key];
     };
 
-    // Bước 1: Gom toàn bộ dữ liệu Nhập / Đạt / Tận dụng / Nhiễm về đúng từng Mã Lô gốc
+    // Bước 1: Gom chính xác Nhập / Đạt / Tận dụng / Nhiễm về đúng từng Mã Lô gốc
     validLogs.forEach(l => {
         const qty = Number(l.qty) || 0;
         if (qty <= 0) return;
 
         const ts = Number(l.time) || Date.now();
-        const codeUpper = String(l.code || '').toUpperCase().trim();
 
         if (l.type === 'IMPORT') {
-            const bCode = codeUpper || 'KHÔNG RÕ';
-            const b = ensureBatch(bCode);
+            const label = String(l.code || 'KHÔNG RÕ').toUpperCase().trim();
+            const b = ensureBatch(label);
             b.importQty += qty;
             if (b.firstImportTime === null || ts < b.firstImportTime) b.firstImportTime = ts;
             if (b.firstAnyTime === null || ts < b.firstAnyTime) b.firstAnyTime = ts;
             if (l.inocDate && !b.inocDate) b.inocDate = l.inocDate;
         } else if (l.type === 'EXPORT' || l.type === 'DESTROY' || l.to === 'HUY') {
-            const bCode = getBaseBatch(l);
-            const b = ensureBatch(bCode);
+            const label = getBaseBatchLabel(l);
+            const b = ensureBatch(label);
             if (b.firstAnyTime === null || ts < b.firstAnyTime) b.firstAnyTime = ts;
 
-            if (l.type === 'DESTROY' || l.to === 'HUY' || /(?:HUY)-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper)) {
-                b.nhiem += qty;
-            } else if (/(?:TD)-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper) || codeUpper.includes('TD-')) {
-                b.td += qty;
-            } else if (l.type === 'EXPORT') {
-                b.dat += qty;
-            }
+            const quality = getLogQuality(l);
+            if (quality === 'HUY') b.nhiem += qty;
+            else if (quality === 'TD') b.td += qty;
+            else b.dat += qty;
         }
     });
 
-    // Bước 2: Tính tỷ lệ riêng cho từng Mã Lô và phân bổ lô vào đúng Tháng
+    // Bước 2: Tính tỷ lệ riêng cho từng Mã Lô (luôn đảm bảo Đạt% + TD% + Nhiễm% = 100%)
     const monthsMap = {};
     const ensureMonth = (mKey) => {
         if (!monthsMap[mKey]) {
@@ -117,12 +164,12 @@ const buildNuoiSoiStats = (supplies, houseAId) => {
     Object.values(batchMap).forEach(b => {
         const totalOut = b.dat + b.td + b.nhiem;
         const isEvaluated = totalOut > 0;
+        const onRackQty = rackStockByKey[b.key] || 0;
 
         const datPctNum = isEvaluated ? (b.dat / totalOut) * 100 : null;
         const tdPctNum = isEvaluated ? (b.td / totalOut) * 100 : null;
         const nhiemPctNum = isEvaluated ? (b.nhiem / totalOut) * 100 : null;
 
-        // Ưu tiên gắn lô vào tháng nhập đầu tiên; nếu lô cũ không có log nhập thì lấy tháng xuất đầu tiên
         const refTime = b.firstImportTime !== null ? b.firstImportTime : (b.firstAnyTime || Date.now());
         const mKey = getMonthKey(refTime);
         const mObj = ensureMonth(mKey);
@@ -142,6 +189,7 @@ const buildNuoiSoiStats = (supplies, houseAId) => {
         mObj.batches.push({
             ...b,
             totalOut,
+            onRackQty,
             isEvaluated,
             datPct: isEvaluated ? datPctNum.toFixed(1) : null,
             tdPct: isEvaluated ? tdPctNum.toFixed(1) : null,
@@ -149,11 +197,12 @@ const buildNuoiSoiStats = (supplies, houseAId) => {
         });
     });
 
-    // Bước 3: Tính trung bình cộng tỷ lệ theo Tháng trên các lô đã lọc
+    // Bước 3: Tính trung bình cộng tỷ lệ theo Tháng trên các mã lô đã lọc
     return Object.values(monthsMap)
         .map(m => {
             m.batches.sort((a, b) => a.code.localeCompare(b.code, 'en', { numeric: true }));
             const k = m.evaluatedBatches;
+            const totalProcessed = m.dat + m.td + m.nhiem;
             return {
                 monthKey: m.monthKey,
                 totalImport: m.totalImport,
@@ -163,6 +212,7 @@ const buildNuoiSoiStats = (supplies, houseAId) => {
                 dat: m.dat,
                 td: m.td,
                 nhiem: m.nhiem,
+                totalProcessed,
                 datPct: k > 0 ? (m.sumDatPct / k).toFixed(1) : '0.0',
                 tdPct: k > 0 ? (m.sumTdPct / k).toFixed(1) : '0.0',
                 nhiemPct: k > 0 ? (m.sumNhiemPct / k).toFixed(1) : '0.0'
@@ -229,18 +279,21 @@ if (!window.showReceipt) {
 
 window.NuoiSoi_Action = {
     filterMonth: (val) => {
+        if (!window._tempIsDirector) return;
         selectedStatsMonth = val || 'ALL';
         if (window._tempNuoiSoiRenderArgs) {
             NuoiSoi.render(window._tempNuoiSoiRenderArgs.data, window._tempNuoiSoiRenderArgs.user);
         }
     },
     toggleStats: () => {
+        if (!window._tempIsDirector) return;
         isStatsCollapsed = !isStatsCollapsed;
         if (window._tempNuoiSoiRenderArgs) {
             NuoiSoi.render(window._tempNuoiSoiRenderArgs.data, window._tempNuoiSoiRenderArgs.user);
         }
     },
     exportStatsCSV: () => {
+        if (!window._tempIsDirector) return Utils.toast("Chỉ Giám đốc mới được xuất thống kê này!", "err");
         const rows = window._tempNuoiSoiStats || [];
         if (!rows.length) return Utils.toast("Chưa có dữ liệu thống kê để xuất!", "err");
 
@@ -252,9 +305,10 @@ window.NuoiSoi_Action = {
                 .map(b => {
                     const name = b.inocDate ? `${b.inocDate} (${b.code})` : b.code;
                     const qtyText = b.importQty > 0 ? b.importQty : `${b.totalOut} đã lọc`;
+                    const statusSuffix = b.onRackQty > 0 ? ` - tồn ${b.onRackQty}` : '';
                     const rateText = b.isEvaluated
-                        ? `Đạt ${b.datPct}% / Nhiễm ${b.nhiemPct}%${b.td > 0 ? ` / TD ${b.tdPct}%` : ''}`
-                        : 'Đang ủ';
+                        ? `Đạt ${b.datPct}% / Nhiễm ${b.nhiemPct}%${b.td > 0 ? ` / TD ${b.tdPct}%` : ''}${statusSuffix}`
+                        : `Đang ủ${statusSuffix}`;
                     return `${name}: ${qtyText} [${rateText}]`;
                 })
                 .join(' | ');
@@ -343,14 +397,16 @@ window.NuoiSoi_Action = {
                     if(confirm(`Bạn có muốn xuất PHIẾU TỔNG KẾT GIÀN ${id} không?`)) {
                         let items = [];
                         batchKeys.forEach(bCode => {
-                            let importLogs = allLogs.filter(l => l.type === 'IMPORT' && l.code === bCode);
+                            const bKey = normalizeBatchKey(bCode);
+                            let importLogs = allLogs.filter(l => l.type === 'IMPORT' && normalizeBatchKey(l.code) === bKey);
                             let totalImport = importLogs.reduce((s, l) => s + Number(l.qty||0), 0);
                             let importTime = importLogs.length ? new Date(Math.min(...importLogs.map(l => l.time))).toLocaleDateString('vi-VN') : '--';
-                            
-                            let datQty = allLogs.filter(l => l.type === 'EXPORT' && (l.code||'').startsWith(bCode + 'D-')).reduce((s, l) => s + Number(l.qty||0), 0);
-                            let tdQty = allLogs.filter(l => l.type === 'EXPORT' && (l.code||'').startsWith(bCode + 'TD-')).reduce((s, l) => s + Number(l.qty||0), 0);
-                            let huyQty = allLogs.filter(l => l.type === 'DESTROY' && (l.code||'').startsWith(bCode + 'HUY-')).reduce((s, l) => s + Number(l.qty||0), 0);
-                            
+
+                            const outLogs = allLogs.filter(l => l.type !== 'IMPORT' && normalizeBatchKey(getBaseBatchLabel(l)) === bKey);
+                            let datQty = outLogs.filter(l => getLogQuality(l) === 'DAT').reduce((s, l) => s + Number(l.qty||0), 0);
+                            let tdQty = outLogs.filter(l => getLogQuality(l) === 'TD').reduce((s, l) => s + Number(l.qty||0), 0);
+                            let huyQty = outLogs.filter(l => getLogQuality(l) === 'HUY').reduce((s, l) => s + Number(l.qty||0), 0);
+
                             huyQty += Number(batches[bCode]);
                             const totalOut = datQty + tdQty + huyQty;
                             const denom = totalOut > 0 ? totalOut : totalImport;
@@ -540,17 +596,17 @@ window.NuoiSoi_Action = {
 
                     if(qDat > 0) {
                         const codeDat = `${sourceBatch}D-${dateStr}`;
-                        batchDb.set(doc(collection(db, `${ROOT_PATH}/supplies`)), { type:'EXPORT', from:houseAId, to:targetHouse, code:codeDat, qty:qDat, user:userName, time:Date.now(), rackId: id, sourceBatch: sourceBatch });
+                        batchDb.set(doc(collection(db, `${ROOT_PATH}/supplies`)), { type:'EXPORT', quality:'DAT', from:houseAId, to:targetHouse, code:codeDat, qty:qDat, user:userName, time:Date.now(), rackId: id, sourceBatch: sourceBatch });
                         batchDb.set(doc(db, `${ROOT_PATH}/houses`, targetHouse), { status:'ACTIVE', batchQty: increment(qDat), currentBatch:codeDat }, { merge: true });
                     }
                     if(qTD > 0) {
                         const codeTD = `${sourceBatch}TD-${dateStr}`;
-                        batchDb.set(doc(collection(db, `${ROOT_PATH}/supplies`)), { type:'EXPORT', from:houseAId, to:targetHouseTD, code:codeTD, qty:qTD, user:userName, time:Date.now(), rackId: id, sourceBatch: sourceBatch });
+                        batchDb.set(doc(collection(db, `${ROOT_PATH}/supplies`)), { type:'EXPORT', quality:'TD', from:houseAId, to:targetHouseTD, code:codeTD, qty:qTD, user:userName, time:Date.now(), rackId: id, sourceBatch: sourceBatch });
                         batchDb.set(doc(db, `${ROOT_PATH}/houses`, targetHouseTD), { status:'ACTIVE', batchQty: increment(qTD), currentBatch:codeTD }, { merge: true });
                     }
                     if(qHuy > 0) {
                         const codeHuy = `${sourceBatch}HUY-${dateStr}`;
-                        batchDb.set(doc(collection(db, `${ROOT_PATH}/supplies`)), { type:'DESTROY', from:houseAId, to:'HUY', code:codeHuy, qty:qHuy, user:userName, time:Date.now(), rackId: id, sourceBatch: sourceBatch });
+                        batchDb.set(doc(collection(db, `${ROOT_PATH}/supplies`)), { type:'DESTROY', quality:'HUY', from:houseAId, to:'HUY', code:codeHuy, qty:qHuy, user:userName, time:Date.now(), rackId: id, sourceBatch: sourceBatch });
                     }
 
                     await batchDb.commit(); 
@@ -582,6 +638,9 @@ export const NuoiSoi = {
         const isManager = ['admin', 'giám đốc', 'quản lý', 'tổ trưởng'].some(r => role.includes(r));
         if(!isManager) { c.innerHTML = '<div class="p-10 text-center text-red-500 font-bold">Bạn không có quyền xem khu vực này.</div>'; return; }
 
+        // PHÂN QUYỀN RIÊNG CHO GIÁM ĐỐC ĐỂ XEM BẢNG THỐNG KÊ
+        const isDirector = ['giám đốc', 'giam doc', 'admin'].some(r => role.includes(r));
+        window._tempIsDirector = isDirector;
         window._tempNuoiSoiRenderArgs = { data, user };
         window._tempHouses = (Array.isArray(data.houses) ? data.houses : []).sort((a,b)=>(a.name||'').localeCompare(b.name||''));
         window._tempHouseA = window._tempHouses.find(h => ['nhà a','kho a', 'kho phôi', 'kho tổng', 'nuôi sợi'].some(n => (h.name||'').toLowerCase().includes(n)));
@@ -590,104 +649,112 @@ export const NuoiSoi = {
         const supplies = Array.isArray(data.supplies) ? data.supplies : [];
         window._tempNuoiSoiData = racks; 
 
-        // TÍNH TOÁN BẢNG THỐNG KÊ THEO MÃ LÔ & TRUNG BÌNH THÁNG
-        const allStats = buildNuoiSoiStats(supplies, window._tempHouseA?.id);
-        const filteredStats = selectedStatsMonth === 'ALL'
-            ? allStats
-            : allStats.filter(m => m.monthKey === selectedStatsMonth);
-        window._tempNuoiSoiStats = filteredStats;
+        let statsCardHtml = '';
+        if (isDirector) {
+            const allStats = buildNuoiSoiStats(supplies, racks, window._tempHouseA?.id);
+            const filteredStats = selectedStatsMonth === 'ALL'
+                ? allStats
+                : allStats.filter(m => m.monthKey === selectedStatsMonth);
+            window._tempNuoiSoiStats = filteredStats;
 
-        const monthOptions = `<option value="ALL" ${selectedStatsMonth === 'ALL' ? 'selected' : ''}>Tất cả tháng</option>` +
-            allStats.map(m => `<option value="${m.monthKey}" ${selectedStatsMonth === m.monthKey ? 'selected' : ''}>${formatMonthLabel(m.monthKey)}</option>`).join('');
+            const monthOptions = `<option value="ALL" ${selectedStatsMonth === 'ALL' ? 'selected' : ''}>Tất cả tháng</option>` +
+                allStats.map(m => `<option value="${m.monthKey}" ${selectedStatsMonth === m.monthKey ? 'selected' : ''}>${formatMonthLabel(m.monthKey)}</option>`).join('');
 
-        const statsRowsHtml = filteredStats.length ? filteredStats.map(m => {
-            const batchListHtml = m.batches.length
-                ? m.batches.map(b => {
-                    const label = b.inocDate
-                        ? `<span class="text-blue-700 font-bold">${escapeHTML(b.inocDate)}</span> <span class="text-slate-400">(${escapeHTML(b.code)})</span>`
-                        : `<span class="text-slate-700 font-bold">${escapeHTML(b.code)}</span>`;
-                    const qtyDisplay = b.importQty > 0
-                        ? b.importQty.toLocaleString()
-                        : `<span class="text-slate-400 font-normal">${b.totalOut.toLocaleString()} (đã lọc)</span>`;
-                    const batchRateHtml = b.isEvaluated
-                        ? `<div class="text-[9px] mt-0.5 flex flex-wrap gap-x-2">
-                            <span class="text-green-600 font-bold">Đ: ${b.datPct}%</span>
-                            ${b.td > 0 ? `<span class="text-orange-600 font-bold">TD: ${b.tdPct}%</span>` : ''}
-                            <span class="text-red-500 font-bold">N: ${b.nhiemPct}%</span>
-                           </div>`
-                        : `<div class="text-[9px] text-slate-400 italic mt-0.5">Đang ủ (chưa lọc)</div>`;
+            const statsRowsHtml = filteredStats.length ? filteredStats.map(m => {
+                const batchListHtml = m.batches.length
+                    ? m.batches.map(b => {
+                        const label = b.inocDate
+                            ? `<span class="text-blue-700 font-bold">${escapeHTML(b.inocDate)}</span> <span class="text-slate-400">(${escapeHTML(b.code)})</span>`
+                            : `<span class="text-slate-700 font-bold">${escapeHTML(b.code)}</span>`;
+                        const qtyDisplay = b.importQty > 0
+                            ? b.importQty.toLocaleString()
+                            : `<span class="text-slate-400 font-normal">${b.totalOut.toLocaleString()} (lọc)</span>`;
+                        const stockTag = b.onRackQty > 0
+                            ? `<span class="text-blue-500 font-semibold">• tồn ${b.onRackQty.toLocaleString()}</span>`
+                            : '';
+                        const batchRateHtml = b.isEvaluated
+                            ? `<div class="text-[9px] mt-0.5 flex flex-wrap gap-x-2">
+                                <span class="text-green-600 font-bold">Đ: ${b.datPct}%</span>
+                                ${b.td > 0 ? `<span class="text-orange-600 font-bold">TD: ${b.tdPct}%</span>` : ''}
+                                <span class="text-red-500 font-bold">N: ${b.nhiemPct}%</span>
+                                ${stockTag}
+                               </div>`
+                            : `<div class="text-[9px] text-slate-400 italic mt-0.5">Đang ủ ${stockTag}</div>`;
 
-                    return `
-                    <div class="py-1 border-b border-dashed border-slate-100 last:border-0">
-                        <div class="flex justify-between gap-2">
-                            <span>${label}</span>
-                            <span class="font-black text-slate-700 whitespace-nowrap">${qtyDisplay}</span>
-                        </div>
-                        ${batchRateHtml}
-                    </div>`;
-                }).join('')
-                : '<span class="text-slate-400 italic">--</span>';
+                        return `
+                        <div class="py-1 border-b border-dashed border-slate-100 last:border-0">
+                            <div class="flex justify-between gap-2">
+                                <span>${label}</span>
+                                <span class="font-black text-slate-700 whitespace-nowrap">${qtyDisplay}</span>
+                            </div>
+                            ${batchRateHtml}
+                        </div>`;
+                    }).join('')
+                    : '<span class="text-slate-400 italic">--</span>';
 
-            const tdSubHtml = m.td > 0
-                ? `<div class="text-[9px] text-orange-600 font-bold mt-0.5">TD: ${m.td.toLocaleString()} (TB ${m.tdPct}%)</div>`
-                : '';
+                const tdSubHtml = m.td > 0
+                    ? `<div class="text-[9px] text-orange-600 font-bold mt-0.5">TD: ${m.td.toLocaleString()} (TB ${m.tdPct}%)</div>`
+                    : '';
 
-            return `
-            <tr class="border-b border-slate-100 hover:bg-blue-50/30 align-top">
-                <td class="p-2 font-black text-blue-800 whitespace-nowrap">
-                    <div>${formatMonthLabel(m.monthKey)}</div>
-                    <div class="text-[9px] font-bold text-slate-400 mt-0.5">TB ${m.evaluatedBatches}/${m.totalBatches} lô</div>
-                </td>
-                <td class="p-2 text-right font-black text-slate-800 whitespace-nowrap">${m.totalImport.toLocaleString()}</td>
-                <td class="p-2 min-w-[165px]">${batchListHtml}</td>
-                <td class="p-2 text-right whitespace-nowrap">
-                    <div class="font-black text-green-700">${m.dat.toLocaleString()}</div>
-                    <div class="text-[10px] font-bold text-green-600">(TB: ${m.datPct}%)</div>
-                    ${tdSubHtml}
-                </td>
-                <td class="p-2 text-right whitespace-nowrap">
-                    <div class="font-black text-red-600">${m.nhiem.toLocaleString()}</div>
-                    <div class="text-[10px] font-bold text-red-500">(TB: ${m.nhiemPct}%)</div>
-                </td>
-            </tr>`;
-        }).join('') : `<tr><td colspan="5" class="p-4 text-center text-slate-400 italic">Chưa có dữ liệu nhập/xuất nuôi sợi</td></tr>`;
+                return `
+                <tr class="border-b border-slate-100 hover:bg-blue-50/30 align-top">
+                    <td class="p-2 font-black text-blue-800 whitespace-nowrap">
+                        <div>${formatMonthLabel(m.monthKey)}</div>
+                        <div class="text-[9px] font-bold text-slate-400 mt-0.5">TB ${m.evaluatedBatches}/${m.totalBatches} lô</div>
+                    </td>
+                    <td class="p-2 text-right font-black text-slate-800 whitespace-nowrap">${m.totalImport.toLocaleString()}</td>
+                    <td class="p-2 min-w-[175px]">${batchListHtml}</td>
+                    <td class="p-2 text-right whitespace-nowrap">
+                        <div class="font-black text-green-700">${m.dat.toLocaleString()}</div>
+                        <div class="text-[10px] font-bold text-green-600">(TB: ${m.datPct}%)</div>
+                        ${tdSubHtml}
+                    </td>
+                    <td class="p-2 text-right whitespace-nowrap">
+                        <div class="font-black text-red-600">${m.nhiem.toLocaleString()}</div>
+                        <div class="text-[10px] font-bold text-red-500">(TB: ${m.nhiemPct}%)</div>
+                    </td>
+                </tr>`;
+            }).join('') : `<tr><td colspan="5" class="p-4 text-center text-slate-400 italic">Chưa có dữ liệu nhập/xuất nuôi sợi</td></tr>`;
 
-        const statsCardHtml = `
-        <div class="bg-white rounded-2xl border border-blue-200 shadow-sm overflow-hidden">
-            <div class="bg-gradient-to-r from-blue-700 to-blue-600 px-3 py-2.5 flex flex-wrap justify-between items-center gap-2">
-                <button onclick="window.NuoiSoi_Action.toggleStats()" class="text-white font-black text-xs uppercase tracking-wide flex items-center gap-1.5">
-                    <i class="fas fa-chart-bar"></i> THỐNG KÊ KHU NUÔI SỢI
-                    <i class="fas fa-chevron-${isStatsCollapsed ? 'down' : 'up'} text-[10px] opacity-80"></i>
-                </button>
-                <div class="flex items-center gap-1.5">
-                    <select onchange="window.NuoiSoi_Action.filterMonth(this.value)" class="text-[10px] font-bold bg-white text-blue-800 px-2 py-1 rounded-lg outline-none shadow-sm">
-                        ${monthOptions}
-                    </select>
-                    <button onclick="window.NuoiSoi_Action.exportStatsCSV()" class="text-[10px] font-bold bg-green-500 active:bg-green-600 text-white px-2.5 py-1 rounded-lg shadow-sm flex items-center gap-1">
-                        <i class="fas fa-file-excel"></i> Excel
+            statsCardHtml = `
+            <div class="bg-white rounded-2xl border border-blue-200 shadow-sm overflow-hidden">
+                <div class="bg-gradient-to-r from-blue-700 to-blue-600 px-3 py-2.5 flex flex-wrap justify-between items-center gap-2">
+                    <button onclick="window.NuoiSoi_Action.toggleStats()" class="text-white font-black text-xs uppercase tracking-wide flex items-center gap-1.5">
+                        <i class="fas fa-chart-bar"></i> THỐNG KÊ KHU NUÔI SỢI
+                        <i class="fas fa-chevron-${isStatsCollapsed ? 'down' : 'up'} text-[10px] opacity-80"></i>
                     </button>
+                    <div class="flex items-center gap-1.5">
+                        <select onchange="window.NuoiSoi_Action.filterMonth(this.value)" class="text-[10px] font-bold bg-white text-blue-800 px-2 py-1 rounded-lg outline-none shadow-sm">
+                            ${monthOptions}
+                        </select>
+                        <button onclick="window.NuoiSoi_Action.exportStatsCSV()" class="text-[10px] font-bold bg-green-500 active:bg-green-600 text-white px-2.5 py-1 rounded-lg shadow-sm flex items-center gap-1">
+                            <i class="fas fa-file-excel"></i> Excel
+                        </button>
+                    </div>
                 </div>
-            </div>
-            ${isStatsCollapsed ? '' : `
-            <div class="overflow-x-auto max-h-80 overflow-y-auto">
-                <table class="w-full text-left border-collapse text-[11px]">
-                    <thead class="sticky top-0 bg-slate-100 text-slate-600 uppercase text-[10px] z-10 border-b border-slate-200">
-                        <tr>
-                            <th class="p-2 whitespace-nowrap">Tháng</th>
-                            <th class="p-2 text-right whitespace-nowrap">Số lượng nhập</th>
-                            <th class="p-2 whitespace-nowrap">Số lượng theo ngày cấy</th>
-                            <th class="p-2 text-right whitespace-nowrap">Số lượng đạt (%)</th>
-                            <th class="p-2 text-right whitespace-nowrap">Số lượng nhiễm (%)</th>
-                        </tr>
-                    </thead>
-                    <tbody>${statsRowsHtml}</tbody>
-                </table>
-            </div>
-            <div class="px-3 py-1.5 bg-slate-50 border-t border-slate-100 text-[9px] text-slate-500 italic">
-                * Tỷ lệ % tính riêng cho từng mã lô đã lọc, sau đó lấy trung bình cộng các lô trong tháng (lô đang ủ không tính vào trung bình).
-            </div>
-            `}
-        </div>`;
+                ${isStatsCollapsed ? '' : `
+                <div class="overflow-x-auto max-h-80 overflow-y-auto">
+                    <table class="w-full text-left border-collapse text-[11px]">
+                        <thead class="sticky top-0 bg-slate-100 text-slate-600 uppercase text-[10px] z-10 border-b border-slate-200">
+                            <tr>
+                                <th class="p-2 whitespace-nowrap">Tháng</th>
+                                <th class="p-2 text-right whitespace-nowrap">Số lượng nhập</th>
+                                <th class="p-2 whitespace-nowrap">Số lượng theo ngày cấy</th>
+                                <th class="p-2 text-right whitespace-nowrap">Số lượng đạt (%)</th>
+                                <th class="p-2 text-right whitespace-nowrap">Số lượng nhiễm (%)</th>
+                            </tr>
+                        </thead>
+                        <tbody>${statsRowsHtml}</tbody>
+                    </table>
+                </div>
+                <div class="px-3 py-1.5 bg-slate-50 border-t border-slate-100 text-[9px] text-slate-500 italic">
+                    * Chỉ hiển thị với Giám đốc. Tỷ lệ tính riêng theo từng mã lô đã lọc (Đạt + TD + Nhiễm = 100%), rồi lấy trung bình cộng theo tháng.
+                </div>
+                `}
+            </div>`;
+        } else {
+            window._tempNuoiSoiStats = [];
+        }
 
         const getRack = (id) => racks.find(r => r.id === id) || { batches: {} };
 
@@ -721,7 +788,7 @@ export const NuoiSoi = {
                     }
                 }
                 const rackDataStr = encodeURIComponent(JSON.stringify({ batches: bMap, time: rack.time }));
-                return `<div style="grid-column: ${col}; grid-row: ${row};" onclick="window.NuoiSoi_Action.edit('${id}', '${rackDataStr}', '${user.name}')" class="bg-white border ${cellClass} p-1.5 rounded cursor-pointer active:scale-95 transition flex flex-col justify-center min-h-[45px] hover:border-purple-400"><div class="flex justify-between items-center border-b border-slate-100 pb-0.5 mb-1"><span class="text-[10px] font-black text-slate-700">Giàn ${id}</span>${badgeHtml}</div><div class="text-[10px] text-slate-500 font-bold">SL: ${qtyHtml}</div></div>`;
+                return `<div style="grid-column: ${col}; grid-row: ${row};" onclick="window.NuoiSoi_Action.edit('${id}', '${rackDataStr}', '${escapeHTML(user.name)}')" class="bg-white border ${cellClass} p-1.5 rounded cursor-pointer active:scale-95 transition flex flex-col justify-center min-h-[45px] hover:border-purple-400"><div class="flex justify-between items-center border-b border-slate-100 pb-0.5 mb-1"><span class="text-[10px] font-black text-slate-700">Giàn ${id}</span>${badgeHtml}</div><div class="text-[10px] text-slate-500 font-bold">SL: ${qtyHtml}</div></div>`;
             };
             grid += renderCell(bId, bData, 1, currentRow); grid += renderCell(aId, aData, 3, currentRow); 
         }
