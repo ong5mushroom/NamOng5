@@ -3,13 +3,12 @@ import { Utils } from '../utils.js';
 
 let activeReportSubTab = 'house'; // 'house' | 'nuoisoi' | 'hr'
 let selectedNuoiSoiMonth = 'ALL';
-let selectedHouseMode = 'CURRENT'; // 'CURRENT' | 'ALL' | 'MONTH'
-let selectedHouseMonth = '';
+let selectedHouseFilter = 'ALL';
+let selectedHouseSort = 'HOUSE'; // 'HOUSE' | 'YIELD_DESC'
 let selectedHRMonth = '';
 
 const isDirectorUser = (user) => {
     const role = (user?.role || '').toLowerCase();
-    // Nếu có tài khoản khác giữ quyền 'admin' không phải Giám đốc, chỉ cần xóa 'admin' khỏi mảng dưới đây
     return ['giám đốc', 'giam doc', 'admin'].some(r => role.includes(r));
 };
 
@@ -20,13 +19,36 @@ const escapeHTML = (str) => {
     }[tag] || tag));
 };
 
+const parseTimestamp = (val) => {
+    if (!val) return null;
+    if (typeof val === 'number') {
+        if (!Number.isFinite(val) || val <= 0) return null;
+        return val < 1e12 ? val * 1000 : val; // Hỗ trợ cả giây và mili-giây
+    }
+    if (typeof val === 'object') {
+        if (typeof val.toMillis === 'function') return val.toMillis();
+        if (typeof val.seconds === 'number') return val.seconds * 1000;
+    }
+    if (typeof val === 'string') {
+        const s = val.trim();
+        const vn = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+        if (vn) {
+            const year = vn[3].length === 2 ? 2000 + Number(vn[3]) : Number(vn[3]);
+            return new Date(year, Number(vn[2]) - 1, Number(vn[1])).getTime();
+        }
+        const parsed = Date.parse(s);
+        if (!Number.isNaN(parsed)) return parsed;
+    }
+    return null;
+};
+
 const getMonthKey = (ts) => {
-    const d = new Date(ts || Date.now());
+    const d = new Date(parseTimestamp(ts) || Date.now());
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 };
 
 const toDateKey = (ts) => {
-    const d = new Date(ts || Date.now());
+    const d = new Date(parseTimestamp(ts) || Date.now());
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
@@ -37,12 +59,21 @@ const formatMonthLabel = (monthKey) => {
 };
 
 const formatDateShort = (ts) => {
-    if (!ts) return '--';
-    const d = new Date(ts);
+    const ms = parseTimestamp(ts);
+    if (!ms) return '--';
+    const d = new Date(ms);
     return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getFullYear()).slice(-2)}`;
 };
 
 const normalizeKey = (str) => String(str || '').toUpperCase().replace(/\s+/g, '').trim();
+
+const normalizeSupplyType = (l) => {
+    const raw = String(l?.type || '').toUpperCase().trim();
+    if (['IMPORT', 'NHAP', 'IN'].includes(raw)) return 'IMPORT';
+    if (['DESTROY', 'HUY', 'NHIEM', 'LOSS'].includes(raw) || String(l?.to || '').toUpperCase() === 'HUY') return 'DESTROY';
+    if (['EXPORT', 'XUAT', 'OUT'].includes(raw)) return 'EXPORT';
+    return raw;
+};
 
 const downloadCSV = (csvContent, fileName) => {
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -59,20 +90,34 @@ const downloadCSV = (csvContent, fileName) => {
 
 const toCSV = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
 
+// Nhận diện toàn bộ các kho / nhà nuôi sợi (không chỉ 1 nhà duy nhất)
+const getNurseryHouseIds = (houses) => {
+    const ids = new Set(['KHO_TONG', 'KHO', 'NUOISOI', 'NUOI_SOI', 'NGUON', '']);
+    const keywords = ['nhà a', 'nha a', 'kho a', 'kho phôi', 'kho phoi', 'kho tổng', 'kho tong', 'nuôi sợi', 'nuoi soi', 'nhà ươm', 'nha uom'];
+    (Array.isArray(houses) ? houses : []).forEach(h => {
+        const nameLower = (h.name || '').toLowerCase();
+        if (keywords.some(kw => nameLower.includes(kw))) {
+            ids.add(h.id);
+            ids.add(normalizeKey(h.name));
+        }
+    });
+    return ids;
+};
+
 // ============================================================================
-// 1. LOGIC THỐNG KÊ KHU NUÔI SỢI (CHUYỂN TỪ NUOISOI.JS SANG)
+// 1. LOGIC THỐNG KÊ KHU NUÔI SỢI (QUÉT ĐỦ TOÀN BỘ LỊCH SỬ TỪ ĐẦU)
 // ============================================================================
-const getBaseBatchLabel = (l) => {
-    if (l.sourceBatch) return String(l.sourceBatch).toUpperCase().trim();
+const getBaseBatchLabel = (l, fallbackMonthKey) => {
+    if (l.sourceBatch && String(l.sourceBatch).trim()) return String(l.sourceBatch).toUpperCase().trim();
     const raw = String(l.code || '').toUpperCase().trim();
-    if (!raw) return 'KHÔNG RÕ';
+    if (!raw) return `KHÔNG MÃ (${formatMonthLabel(fallbackMonthKey)})`;
     const cleaned = raw.replace(/(?:TD|HUY|D)-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/, '').trim();
     return cleaned || raw;
 };
 
-const getLogQuality = (l) => {
+const getLogQuality = (l, normalizedType) => {
     if (l.quality === 'DAT' || l.quality === 'TD' || l.quality === 'HUY') return l.quality;
-    if (l.type === 'DESTROY' || l.to === 'HUY') return 'HUY';
+    if (normalizedType === 'DESTROY' || String(l.to || '').toUpperCase() === 'HUY') return 'HUY';
 
     const codeUpper = String(l.code || '').toUpperCase().trim();
     if (l.sourceBatch) {
@@ -88,34 +133,48 @@ const getLogQuality = (l) => {
     return 'DAT';
 };
 
-const isNuoiSoiLog = (l, houseAId) => {
+const isNuoiSoiLog = (l, nurseryIds, growingHouseIds) => {
     if (!l || l.canceled === true || l.status === 'CANCELED' || l.status === 'DELETED') return false;
+    const type = normalizeSupplyType(l);
+    if (!['IMPORT', 'EXPORT', 'DESTROY'].includes(type)) return false;
+
     const codeUpper = String(l.code || '').toUpperCase().trim();
+    const fromVal = l.from || '';
+    const fromNorm = normalizeKey(fromVal);
     const hasNuoiSoiMeta = Boolean(l.rackId) || Boolean(l.sourceBatch);
 
-    if (l.type === 'IMPORT') {
-        if (hasNuoiSoiMeta || l.to === 'KHO_TONG') return true;
-        return houseAId ? l.to === houseAId : true;
+    // Mọi lệnh NHẬP phôi trong bảng supplies đều được tính để không sót dữ liệu cũ
+    if (type === 'IMPORT') return true;
+
+    // Lệnh XUẤT: nhận mọi lệnh xuất từ kho/nuôi sợi hoặc kho cũ (chỉ loại khi xuất từ nhà trồng nấm sang nhà khác không có meta nuôi sợi)
+    if (type === 'EXPORT') {
+        if (hasNuoiSoiMeta || !fromVal || nurseryIds.has(fromVal) || nurseryIds.has(fromNorm)) return true;
+        if (/(?:TD|D)-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper)) return true;
+        return !growingHouseIds.has(fromVal);
     }
-    if (l.type === 'DESTROY' || l.to === 'HUY') {
-        if (hasNuoiSoiMeta || l.from === 'KHO_TONG') return true;
-        if (houseAId) {
-            if (l.from) return l.from === houseAId;
-            return /HUY-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper);
-        }
-        return !l.from || /HUY-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper);
+
+    // Lệnh HỦY/NHIỄM: nhận mọi lệnh hủy từ kho/nuôi sợi, lệnh không ghi nguồn, hoặc mang mã HUY- của nuôi sợi
+    if (type === 'DESTROY') {
+        if (hasNuoiSoiMeta || !fromVal || nurseryIds.has(fromVal) || nurseryIds.has(fromNorm)) return true;
+        if (/HUY-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper)) return true;
+        return !growingHouseIds.has(fromVal);
     }
-    if (l.type === 'EXPORT') {
-        if (hasNuoiSoiMeta || l.from === 'KHO_TONG') return true;
-        return houseAId ? l.from === houseAId : /(?:TD|D)-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper);
-    }
+
     return false;
 };
 
-const buildNuoiSoiStats = (supplies, racks, houseAId) => {
-    const validLogs = supplies.filter(l => isNuoiSoiLog(l, houseAId));
-    const rackStockByKey = {};
+const buildNuoiSoiStats = (supplies, racks, houses) => {
+    const nurseryIds = getNurseryHouseIds(houses);
+    const growingHouseIds = new Set(
+        (Array.isArray(houses) ? houses : [])
+            .filter(h => !nurseryIds.has(h.id) && !nurseryIds.has(normalizeKey(h.name)))
+            .map(h => h.id)
+    );
 
+    const validLogs = (Array.isArray(supplies) ? supplies : []).filter(l => isNuoiSoiLog(l, nurseryIds, growingHouseIds));
+
+    // Ghi nhận tồn thực tế đang còn trên giàn
+    const rackStockByKey = {};
     (Array.isArray(racks) ? racks : []).forEach(r => {
         const bMap = { ...(r.batches || {}) };
         if (r.batch && r.qty) bMap[r.batch] = (bMap[r.batch] || 0) + Number(r.qty);
@@ -143,20 +202,22 @@ const buildNuoiSoiStats = (supplies, racks, houseAId) => {
     validLogs.forEach(l => {
         const qty = Number(l.qty) || 0;
         if (qty <= 0) return;
-        const ts = Number(l.time) || Date.now();
+        const ts = parseTimestamp(l.time || l.date || l.createdAt) || Date.now();
+        const mKey = getMonthKey(ts);
+        const type = normalizeSupplyType(l);
 
-        if (l.type === 'IMPORT') {
-            const label = String(l.code || 'KHÔNG RÕ').toUpperCase().trim();
+        if (type === 'IMPORT') {
+            const label = String(l.code || '').toUpperCase().trim() || `KHÔNG MÃ (${formatMonthLabel(mKey)})`;
             const b = ensureBatch(label);
             b.importQty += qty;
             if (b.firstImportTime === null || ts < b.firstImportTime) b.firstImportTime = ts;
             if (b.firstAnyTime === null || ts < b.firstAnyTime) b.firstAnyTime = ts;
             if (l.inocDate && !b.inocDate) b.inocDate = l.inocDate;
-        } else if (l.type === 'EXPORT' || l.type === 'DESTROY' || l.to === 'HUY') {
-            const label = getBaseBatchLabel(l);
+        } else {
+            const label = getBaseBatchLabel(l, mKey);
             const b = ensureBatch(label);
             if (b.firstAnyTime === null || ts < b.firstAnyTime) b.firstAnyTime = ts;
-            const quality = getLogQuality(l);
+            const quality = getLogQuality(l, type);
             if (quality === 'HUY') b.nhiem += qty;
             else if (quality === 'TD') b.td += qty;
             else b.dat += qty;
@@ -227,168 +288,209 @@ const buildNuoiSoiStats = (supplies, racks, houseAId) => {
 };
 
 // ============================================================================
-// 2. LOGIC THỐNG KÊ SẢN XUẤT TỪNG NHÀ & NHẬN ĐỊNH MÙA VỤ
+// 2. LOGIC BÁO CÁO NĂNG SUẤT ĐƠN GIẢN — ĐẦY ĐỦ CÁC VỤ CỦA TỪNG NHÀ
 // ============================================================================
-const getAutoSeasonName = (ts) => {
-    if (!ts) return 'Chưa xác định';
-    const m = new Date(ts).getMonth() + 1;
-    if (m >= 11 || m <= 1) return 'Mùa lạnh - khô (T11–T1)';
-    if (m >= 2 && m <= 4) return 'Mùa nắng / giao mùa (T2–T4)';
-    return 'Mùa mưa - ẩm (T5–T10)';
-};
-
 const matchHarvestToHouse = (log, house) => {
     const areaNorm = normalizeKey(log.area);
     const nameNorm = normalizeKey(house.name);
     const idNorm = normalizeKey(house.id);
-    if (!areaNorm && !log.houseId) return false;
     if (log.houseId && log.houseId === house.id) return true;
+    if (!areaNorm) return false;
     return areaNorm === nameNorm || areaNorm === idNorm;
 };
 
-const buildHouseProductionStats = (houses, supplies, harvestLogs, houseAId, mode, monthFilter) => {
-    const prodHouses = houses
+const matchSupplyToHouse = (log, house) => {
+    if (normalizeSupplyType(log) !== 'EXPORT') return false;
+    const toVal = log.to || '';
+    if (!toVal || String(toVal).toUpperCase() === 'HUY') return false;
+    return toVal === house.id || normalizeKey(toVal) === normalizeKey(house.name);
+};
+
+const buildHouseCyclesReport = (houses, supplies, harvestLogs) => {
+    const nurseryIds = getNurseryHouseIds(houses);
+    const prodHouses = (Array.isArray(houses) ? houses : [])
         .filter(h => {
-            if (h.id !== houseAId) return true;
+            const isNursery = nurseryIds.has(h.id) || nurseryIds.has(normalizeKey(h.name));
+            if (!isNursery) return true;
             return harvestLogs.some(l => matchHarvestToHouse(l, h));
         })
         .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'vi', { numeric: true }));
 
-    const rawRows = prodHouses.map(h => {
-        const exportsToHouse = supplies
-            .filter(s => s.type === 'EXPORT' && s.to === h.id && Number(s.qty) > 0)
-            .sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0));
+    const allCycles = [];
 
-        // Tách chu kỳ gần nhất nếu khoảng cách giữa 2 đợt xuất phôi vào nhà > 45 ngày
-        let latestCycleStart = null;
-        let latestCycleExportQty = 0;
-        if (exportsToHouse.length > 0) {
-            let cycleStartIdx = 0;
-            for (let i = 1; i < exportsToHouse.length; i++) {
-                const gapDays = ((Number(exportsToHouse[i].time) || 0) - (Number(exportsToHouse[i - 1].time) || 0)) / 86400000;
-                if (gapDays > 45) cycleStartIdx = i;
-            }
-            latestCycleStart = Number(exportsToHouse[cycleStartIdx].time) || null;
-            latestCycleExportQty = exportsToHouse.slice(cycleStartIdx).reduce((s, x) => s + (Number(x.qty) || 0), 0);
-        }
+    prodHouses.forEach(h => {
+        const exportsToHouse = (Array.isArray(supplies) ? supplies : [])
+            .filter(s => matchSupplyToHouse(s, h) && Number(s.qty) > 0)
+            .map(s => ({ ...s, _ts: parseTimestamp(s.time || s.date || s.createdAt) || 0 }))
+            .filter(s => s._ts > 0)
+            .sort((a, b) => a._ts - b._ts);
 
-        const totalAllExports = exportsToHouse.reduce((s, x) => s + (Number(x.qty) || 0), 0);
-        const houseHarvestsAll = harvestLogs
+        const houseHarvests = (Array.isArray(harvestLogs) ? harvestLogs : [])
             .filter(l => matchHarvestToHouse(l, h) && Number(l.total) > 0)
-            .sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0));
+            .map(l => ({ ...l, _ts: parseTimestamp(l.time || l.date || l.createdAt) || 0 }))
+            .filter(l => l._ts > 0)
+            .sort((a, b) => a._ts - b._ts);
 
-        let filteredHarvests = houseHarvestsAll;
-        let spawnQty = Number(h.batchQty) || 0;
+        const cycles = [];
 
-        if (mode === 'CURRENT') {
-            if (latestCycleStart !== null) {
-                filteredHarvests = houseHarvestsAll.filter(l => (Number(l.time) || 0) >= latestCycleStart - 7 * 86400000);
-            }
-            if (spawnQty <= 0) spawnQty = latestCycleExportQty || totalAllExports;
-        } else if (mode === 'ALL') {
-            spawnQty = totalAllExports > 0 ? totalAllExports : (Number(h.batchQty) || 0);
-        } else if (mode === 'MONTH' && monthFilter) {
-            filteredHarvests = houseHarvestsAll.filter(l => getMonthKey(l.time) === monthFilter);
-            if (spawnQty <= 0) spawnQty = latestCycleExportQty || totalAllExports;
+        // Bước 1: Tách các vụ dựa trên lịch sử xuất phôi vào nhà
+        if (exportsToHouse.length > 0) {
+            let current = null;
+            exportsToHouse.forEach(exp => {
+                if (!current) {
+                    current = {
+                        startTs: exp._ts,
+                        lastExportTs: exp._ts,
+                        spawnQty: Number(exp.qty) || 0,
+                        batches: new Set(exp.code ? [String(exp.code).toUpperCase().trim()] : []),
+                        harvests: []
+                    };
+                } else {
+                    const gapDays = (exp._ts - current.lastExportTs) / 86400000;
+                    const hadHarvestInBetween = houseHarvests.some(hv => hv._ts > current.startTs && hv._ts < exp._ts);
+                    // Tách vụ mới nếu cách đợt lên phôi trước > 45 ngày, hoặc đã hái nấm xong rồi > 25 ngày sau lên phôi mới
+                    if (gapDays > 45 || (hadHarvestInBetween && gapDays > 25)) {
+                        cycles.push(current);
+                        current = {
+                            startTs: exp._ts,
+                            lastExportTs: exp._ts,
+                            spawnQty: Number(exp.qty) || 0,
+                            batches: new Set(exp.code ? [String(exp.code).toUpperCase().trim()] : []),
+                            harvests: []
+                        };
+                    } else {
+                        current.lastExportTs = exp._ts;
+                        current.spawnQty += Number(exp.qty) || 0;
+                        if (exp.code) current.batches.add(String(exp.code).toUpperCase().trim());
+                    }
+                }
+            });
+            if (current) cycles.push(current);
         }
 
-        const totalKg = filteredHarvests.reduce((s, l) => s + (Number(l.total) || 0), 0);
-        const harvestDaySet = new Set(filteredHarvests.map(l => toDateKey(l.time)));
-        const firstHarvestTs = filteredHarvests.length ? Number(filteredHarvests[0].time) : null;
-        const lastHarvestTs = filteredHarvests.length ? Number(filteredHarvests[filteredHarvests.length - 1].time) : null;
-        const spanDays = (firstHarvestTs && lastHarvestTs)
-            ? Math.max(1, Math.round((lastHarvestTs - firstHarvestTs) / 86400000) + 1)
-            : 0;
-
-        // Gom chi tiết phân loại nấm (nếu có)
-        const detailsMap = {};
-        filteredHarvests.forEach(l => {
-            if (l.details && typeof l.details === 'object') {
-                Object.entries(l.details).forEach(([k, v]) => {
-                    const num = Number(v) || 0;
-                    if (num > 0) detailsMap[k] = (detailsMap[k] || 0) + num;
-                });
+        // Bước 2: Gắn các log thu hoạch vào đúng vụ (và tách riêng các vụ cũ trước khi có log xuất phôi)
+        const earlyHarvests = [];
+        houseHarvests.forEach(hv => {
+            if (cycles.length === 0 || hv._ts < cycles[0].startTs - 7 * 86400000) {
+                earlyHarvests.push(hv);
+            } else {
+                let targetIdx = 0;
+                for (let i = 0; i < cycles.length; i++) {
+                    if (cycles[i].startTs <= hv._ts + 3 * 86400000) targetIdx = i;
+                    else break;
+                }
+                cycles[targetIdx].harvests.push(hv);
             }
         });
 
-        const yieldKgPerBag = (spawnQty > 0 && totalKg > 0) ? (totalKg / spawnQty) : 0;
-        const yieldGramPerBag = yieldKgPerBag * 1000;
-        const autoSeason = getAutoSeasonName(firstHarvestTs || latestCycleStart);
-
-        return {
-            id: h.id,
-            name: h.name || h.id,
-            status: h.status || '',
-            currentBatch: h.currentBatch || '',
-            spawnQty,
-            totalKg,
-            yieldKgPerBag,
-            yieldGramPerBag,
-            firstHarvestTs,
-            lastHarvestTs,
-            spanDays,
-            harvestSessions: harvestDaySet.size,
-            detailsMap,
-            autoSeason,
-            seasonTag: h.seasonTag || '',
-            directorNote: h.directorNote || '',
-            directorNoteTime: h.directorNoteTime || null
-        };
-    });
-
-    // Tính năng suất trung bình toàn trại (trên các nhà có cả phôi và sản lượng) để làm chuẩn so sánh mùa vụ
-    const evaluatedRows = rawRows.filter(r => r.spawnQty > 0 && r.totalKg > 0);
-    const totalFarmKg = evaluatedRows.reduce((s, r) => s + r.totalKg, 0);
-    const totalFarmBags = evaluatedRows.reduce((s, r) => s + r.spawnQty, 0);
-    const farmAvgGram = totalFarmBags > 0 ? (totalFarmKg / totalFarmBags) * 1000 : 0;
-
-    const rows = rawRows.map(r => {
-        let assessment = 'Đang nuôi / chưa thu hoạch';
-        let badgeColor = 'bg-slate-100 text-slate-500';
-
-        if (r.totalKg > 0 && r.spawnQty > 0) {
-            if (r.spanDays > 0 && r.spanDays < 15 && r.yieldGramPerBag < farmAvgGram * 0.7) {
-                assessment = 'Mới vào đợt thu đầu — Tiếp tục theo dõi';
-                badgeColor = 'bg-blue-50 text-blue-700';
-            } else if (farmAvgGram > 0) {
-                const diffPct = ((r.yieldGramPerBag - farmAvgGram) / farmAvgGram) * 100;
-                if (diffPct >= 10) {
-                    assessment = `Vượt chuẩn (+${diffPct.toFixed(0)}% so với TB trại) — Thời tiết & phôi rất thuận`;
-                    badgeColor = 'bg-green-100 text-green-700';
-                } else if (diffPct <= -15) {
-                    assessment = `Thấp hơn TB trại (${diffPct.toFixed(0)}%) — Cần rà soát nhiệt/ẩm hoặc lô phôi`;
-                    badgeColor = 'bg-red-100 text-red-700';
+        // Tách các vụ cũ (chưa có log xuất phôi) theo khoảng nghỉ > 40 ngày giữa 2 đợt hái
+        const earlyCycles = [];
+        if (earlyHarvests.length > 0) {
+            let curEarly = null;
+            earlyHarvests.forEach(hv => {
+                if (!curEarly) {
+                    curEarly = {
+                        startTs: hv._ts,
+                        lastExportTs: hv._ts,
+                        spawnQty: 0,
+                        batches: new Set(),
+                        harvests: [hv]
+                    };
                 } else {
-                    assessment = 'Ổn định — Năng suất sát trung bình toàn trại';
-                    badgeColor = 'bg-emerald-50 text-emerald-700';
+                    const lastHvTs = curEarly.harvests[curEarly.harvests.length - 1]._ts;
+                    if ((hv._ts - lastHvTs) / 86400000 > 40) {
+                        earlyCycles.push(curEarly);
+                        curEarly = {
+                            startTs: hv._ts,
+                            lastExportTs: hv._ts,
+                            spawnQty: 0,
+                            batches: new Set(),
+                            harvests: [hv]
+                        };
+                    } else {
+                        curEarly.harvests.push(hv);
+                    }
                 }
-            }
-        } else if (r.totalKg > 0 && r.spawnQty === 0) {
-            assessment = 'Đã có sản lượng nhưng chưa cập nhật số phôi vào nhà';
-            badgeColor = 'bg-amber-50 text-amber-700';
+            });
+            if (curEarly) earlyCycles.push(curEarly);
         }
 
-        return { ...r, assessment, badgeColor };
+        const combined = [...earlyCycles, ...cycles];
+
+        // Nếu nhà chưa có log xuất phôi hay thu hoạch nào nhưng đang có batchQty hiện tại
+        if (combined.length === 0 && (Number(h.batchQty) || 0) > 0) {
+            combined.push({
+                startTs: Date.now(),
+                lastExportTs: Date.now(),
+                spawnQty: Number(h.batchQty) || 0,
+                batches: new Set(h.currentBatch ? [String(h.currentBatch).toUpperCase().trim()] : []),
+                harvests: []
+            });
+        }
+
+        // Nếu vụ cuối cùng chưa có spawnQty từ log xuất thì lấy dự phòng từ h.batchQty
+        if (combined.length > 0) {
+            const lastC = combined[combined.length - 1];
+            if (lastC.spawnQty <= 0 && (Number(h.batchQty) || 0) > 0) {
+                lastC.spawnQty = Number(h.batchQty) || 0;
+            }
+        }
+
+        const cycleNotesMap = (h.cycleNotes && typeof h.cycleNotes === 'object') ? h.cycleNotes : {};
+
+        combined.forEach((cy, idx) => {
+            const cycleNo = idx + 1;
+            const cycleKey = `${h.id}__v${cycleNo}`;
+            const totalKg = cy.harvests.reduce((s, l) => s + (Number(l.total) || 0), 0);
+            const firstHvTs = cy.harvests.length ? cy.harvests[0]._ts : null;
+            const lastHvTs = cy.harvests.length ? cy.harvests[cy.harvests.length - 1]._ts : null;
+            const yieldKgPerBag = (cy.spawnQty > 0 && totalKg > 0) ? (totalKg / cy.spawnQty) : 0;
+            const yieldGramPerBag = yieldKgPerBag * 1000;
+            const isLatest = idx === combined.length - 1;
+            const note = cycleNotesMap[cycleKey] || (isLatest ? (h.directorNote || '') : '');
+
+            allCycles.push({
+                cycleKey,
+                houseId: h.id,
+                houseName: h.name || h.id,
+                cycleNo,
+                totalCyclesInHouse: combined.length,
+                startTs: cy.startTs,
+                firstHvTs,
+                lastHvTs,
+                spawnQty: cy.spawnQty,
+                totalKg,
+                yieldKgPerBag,
+                yieldGramPerBag,
+                note
+            });
+        });
     });
 
-    // Thống kê tổng quan theo mùa vụ từ toàn bộ harvest_logs
-    const seasonTotals = {};
-    harvestLogs.forEach(l => {
-        const kg = Number(l.total) || 0;
-        if (kg <= 0) return;
-        const sName = getAutoSeasonName(l.time);
-        if (!seasonTotals[sName]) seasonTotals[sName] = { kg: 0, days: new Set() };
-        seasonTotals[sName].kg += kg;
-        seasonTotals[sName].days.add(toDateKey(l.time));
+    // Tìm nhà/vụ có năng suất cao nhất
+    let maxYieldGram = 0;
+    let bestRow = null;
+    allCycles.forEach(r => {
+        if (r.yieldGramPerBag > maxYieldGram) {
+            maxYieldGram = r.yieldGramPerBag;
+            bestRow = r;
+        }
     });
 
-    return {
-        rows,
-        totalKgAll: rawRows.reduce((s, r) => s + r.totalKg, 0),
-        totalBagsAll: rawRows.reduce((s, r) => s + r.spawnQty, 0),
-        farmAvgGram,
-        seasonTotals
-    };
+    const rows = allCycles.map(r => {
+        let vsBestPct = null;
+        let diffGram = null;
+        let isBest = false;
+
+        if (maxYieldGram > 0 && r.yieldGramPerBag > 0) {
+            vsBestPct = (r.yieldGramPerBag / maxYieldGram) * 100;
+            diffGram = r.yieldGramPerBag - maxYieldGram;
+            isBest = Math.abs(r.yieldGramPerBag - maxYieldGram) < 0.05;
+        }
+        return { ...r, vsBestPct, diffGram, isBest };
+    });
+
+    return { prodHouses, rows, maxYieldGram, bestRow };
 };
 
 // ============================================================================
@@ -397,7 +499,7 @@ const buildHouseProductionStats = (houses, supplies, harvestLogs, houseAId, mode
 const getWorkingDaysInMonth = (monthKey) => {
     const [yStr, mStr] = monthKey.split('-');
     const year = Number(yStr);
-    const month = Number(mStr); // 1..12
+    const month = Number(mStr);
     const now = new Date();
     const curY = now.getFullYear();
     const curM = now.getMonth() + 1;
@@ -409,7 +511,6 @@ const getWorkingDaysInMonth = (monthKey) => {
 
     let workDays = 0;
     for (let d = 1; d <= lastDay; d++) {
-        // Nghỉ Chủ Nhật theo quy định chấm công của app
         if (new Date(year, month - 1, d).getDay() !== 0) workDays++;
     }
     return workDays;
@@ -417,9 +518,9 @@ const getWorkingDaysInMonth = (monthKey) => {
 
 const buildHRMonthlyStats = (employees, tasks, monthKey) => {
     const workDays = getWorkingDaysInMonth(monthKey);
-    const monthTasks = tasks.filter(t => getMonthKey(t.time) === monthKey);
+    const monthTasks = (Array.isArray(tasks) ? tasks : []).filter(t => getMonthKey(t.time) === monthKey);
 
-    const rows = employees
+    const rows = (Array.isArray(employees) ? employees : [])
         .slice()
         .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'vi'))
         .map(emp => {
@@ -429,16 +530,13 @@ const buildHRMonthlyStats = (employees, tasks, monthKey) => {
 
             const checkinDates = new Set();
             const lateDates = new Set();
-            const assignedTaskDates = new Set();
             const acceptedTaskDates = new Set();
             const unacceptedTaskDates = new Set();
 
             let approvedLeaveDays = 0;
-            let pendingLeaveCount = 0;
             let unexcusedSystemLogs = 0;
             let totalTasks = 0;
             let doneTasks = 0;
-            let doingTasks = 0;
             let pendingTasks = 0;
             let incompleteTasks = 0;
             let failedTasks = 0;
@@ -456,18 +554,15 @@ const buildHRMonthlyStats = (employees, tasks, monthKey) => {
                     const matchDays = String(t.title || '').match(/Nghỉ\s+(\d+(?:\.\d+)?)\s*ngày/i);
                     const leaveQty = matchDays ? Number(matchDays[1]) : 1;
                     if (t.status === 'DONE') approvedLeaveDays += leaveQty;
-                    else if (t.status === 'PENDING') pendingLeaveCount += 1;
                 } else if ((!t.type || t.type === 'TASK') && matchById) {
                     if (titleLower.includes('nghỉ không phép')) {
                         unexcusedSystemLogs += 1;
                     } else {
                         totalTasks += 1;
-                        assignedTaskDates.add(dKey);
                         if (t.status === 'PENDING') {
                             pendingTasks += 1;
                             unacceptedTaskDates.add(dKey);
                         } else if (t.status === 'DOING') {
-                            doingTasks += 1;
                             acceptedTaskDates.add(dKey);
                         } else if (t.status === 'DONE') {
                             acceptedTaskDates.add(dKey);
@@ -484,7 +579,6 @@ const buildHRMonthlyStats = (employees, tasks, monthKey) => {
             const onTimeDays = Math.max(0, workedDays - lateDays);
             const noCheckinDays = Math.max(0, workDays - workedDays - Math.round(approvedLeaveDays));
 
-            // Ngày có giao việc nhưng nhân viên không bấm nhận việc nào trong ngày đó
             let daysNotAcceptTask = 0;
             unacceptedTaskDates.forEach(d => {
                 if (!acceptedTaskDates.has(d)) daysNotAcceptTask++;
@@ -493,25 +587,9 @@ const buildHRMonthlyStats = (employees, tasks, monthKey) => {
             const completionRate = totalTasks > 0 ? ((doneTasks / totalTasks) * 100).toFixed(0) : '--';
 
             return {
-                id: empId,
-                name: empName,
-                role: emp.role || 'nhân viên',
-                score: Math.round(emp.score || 0),
-                workedDays,
-                onTimeDays,
-                lateDays,
-                approvedLeaveDays,
-                pendingLeaveCount,
-                noCheckinDays,
-                unexcusedSystemLogs,
-                totalTasks,
-                doneTasks,
-                doingTasks,
-                pendingTasks,
-                incompleteTasks,
-                failedTasks,
-                daysNotAcceptTask,
-                completionRate
+                id: empId, name: empName, role: emp.role || 'nhân viên', score: Math.round(emp.score || 0),
+                workedDays, onTimeDays, lateDays, approvedLeaveDays, noCheckinDays, unexcusedSystemLogs,
+                totalTasks, doneTasks, pendingTasks, incompleteTasks, failedTasks, daysNotAcceptTask, completionRate
             };
         });
 
@@ -532,14 +610,14 @@ window.Report_Action = {
         selectedNuoiSoiMonth = val || 'ALL';
         if (window._tempReportArgs) Report.render(window._tempReportArgs.data, window._tempReportArgs.user);
     },
-    setHouseMode: (val) => {
+    setHouseFilter: (val) => {
         if (!window._tempReportIsDirector) return;
-        selectedHouseMode = val || 'CURRENT';
+        selectedHouseFilter = val || 'ALL';
         if (window._tempReportArgs) Report.render(window._tempReportArgs.data, window._tempReportArgs.user);
     },
-    setHouseMonth: (val) => {
+    setHouseSort: (val) => {
         if (!window._tempReportIsDirector) return;
-        selectedHouseMonth = val;
+        selectedHouseSort = val || 'HOUSE';
         if (window._tempReportArgs) Report.render(window._tempReportArgs.data, window._tempReportArgs.user);
     },
     setHRMonth: (val) => {
@@ -547,56 +625,41 @@ window.Report_Action = {
         selectedHRMonth = val;
         if (window._tempReportArgs) Report.render(window._tempReportArgs.data, window._tempReportArgs.user);
     },
-    editHouseNote: (houseId) => {
+    editCycleNote: (cycleKey) => {
         if (!window._tempReportIsDirector) return Utils.toast("Chỉ Giám đốc mới có quyền ghi chú!", "err");
-        const row = (window._tempReportHouseRows || []).find(r => r.id === houseId);
+        const row = (window._tempReportHouseRows || []).find(r => r.cycleKey === cycleKey);
         if (!row) return;
 
-        const seasonOptions = [
-            { val: '', label: `-- Tự động (${row.autoSeason}) --` },
-            { val: 'Mùa lạnh - khô (Chính vụ)', label: 'Mùa lạnh - khô (Chính vụ)' },
-            { val: 'Mùa nắng / giao mùa', label: 'Mùa nắng / giao mùa' },
-            { val: 'Mùa mưa - ẩm', label: 'Mùa mưa - ẩm' },
-            { val: 'Trái vụ / Thử nghiệm', label: 'Trái vụ / Thử nghiệm' }
-        ];
-
-        Utils.modal(`GHI CHÚ GIÁM ĐỐC - ${escapeHTML(row.name)}`, `
+        Utils.modal(`GHI CHÚ - ${escapeHTML(row.houseName)} (VỤ ${row.cycleNo})`, `
             <div class="space-y-3 text-left">
                 <div class="bg-slate-50 p-2.5 rounded-xl border border-slate-200 text-[11px] space-y-1">
-                    <div class="flex justify-between"><span class="text-slate-500">Số lượng phôi:</span><b class="text-slate-800">${row.spawnQty.toLocaleString()} bịch</b></div>
-                    <div class="flex justify-between"><span class="text-slate-500">Sản lượng nấm:</span><b class="text-green-700">${row.totalKg.toFixed(1)} kg</b></div>
-                    <div class="flex justify-between"><span class="text-slate-500">Năng suất TB:</span><b class="text-blue-700">${row.yieldGramPerBag > 0 ? Math.round(row.yieldGramPerBag) + ' g/bịch' : '--'}</b></div>
-                </div>
-                <div>
-                    <label class="block text-[10px] font-bold text-slate-500 uppercase mb-1">Nhãn mùa vụ:</label>
-                    <select id="gd-season-tag" class="w-full p-2.5 border border-slate-300 rounded-xl text-xs font-bold text-slate-700 outline-none focus:border-blue-500">
-                        ${seasonOptions.map(o => `<option value="${escapeHTML(o.val)}" ${row.seasonTag === o.val ? 'selected' : ''}>${escapeHTML(o.label)}</option>`).join('')}
-                    </select>
+                    <div class="flex justify-between"><span class="text-slate-500">Số lượng phôi:</span><b>${row.spawnQty > 0 ? row.spawnQty.toLocaleString() + ' bịch' : '--'}</b></div>
+                    <div class="flex justify-between"><span class="text-slate-500">Số lượng nấm:</span><b class="text-green-700">${row.totalKg.toFixed(1)} kg</b></div>
+                    <div class="flex justify-between"><span class="text-slate-500">Năng suất:</span><b class="text-blue-700">${row.yieldGramPerBag > 0 ? Math.round(row.yieldGramPerBag) + ' g/bịch' : '--'}</b></div>
                 </div>
                 <div>
                     <label class="block text-[10px] font-bold text-slate-500 uppercase mb-1">Ghi chú theo dõi của Giám đốc:</label>
-                    <textarea id="gd-house-note" rows="4" class="w-full p-2.5 border border-slate-300 rounded-xl text-xs outline-none focus:border-blue-500" placeholder="Ghi nhận tình trạng tơ, độ ẩm, thời tiết, chất lượng phôi, lưu ý đợt sau...">${escapeHTML(row.directorNote)}</textarea>
+                    <textarea id="gd-cycle-note" rows="4" class="w-full p-2.5 border border-slate-300 rounded-xl text-xs outline-none focus:border-blue-500" placeholder="Nhập nhận xét mùa vụ, chất lượng phôi, lưu ý...">${escapeHTML(row.note)}</textarea>
                 </div>
-                <button id="btn-save-gd-note" class="w-full py-3 bg-blue-600 active:bg-blue-700 text-white font-bold rounded-xl text-xs shadow-md">LƯU GHI CHÚ THEO DÕI</button>
+                <button id="btn-save-cycle-note" class="w-full py-2.5 bg-blue-600 active:bg-blue-700 text-white font-bold rounded-xl text-xs shadow-md">LƯU GHI CHÚ</button>
             </div>
         `, []);
 
         setTimeout(() => {
-            const btn = document.getElementById('btn-save-gd-note');
+            const btn = document.getElementById('btn-save-cycle-note');
             if (btn) btn.onclick = async () => {
                 try {
                     btn.disabled = true;
-                    const noteVal = document.getElementById('gd-house-note').value.trim();
-                    const seasonVal = document.getElementById('gd-season-tag').value;
+                    const noteVal = document.getElementById('gd-cycle-note').value.trim();
+                    const houseDoc = (window._tempReportArgs?.data?.houses || []).find(h => h.id === row.houseId) || {};
+                    const nextCycleNotes = { ...(houseDoc.cycleNotes || {}), [cycleKey]: noteVal };
                     const batchDb = writeBatch(db);
-                    batchDb.set(doc(db, `${ROOT_PATH}/houses`, houseId), {
-                        directorNote: noteVal,
-                        seasonTag: seasonVal,
-                        directorNoteTime: Date.now()
+                    batchDb.set(doc(db, `${ROOT_PATH}/houses`, row.houseId), {
+                        cycleNotes: nextCycleNotes
                     }, { merge: true });
                     await batchDb.commit();
                     Utils.modal(null);
-                    Utils.toast("✅ Đã lưu ghi chú Giám đốc!");
+                    Utils.toast("✅ Đã lưu ghi chú vụ!");
                 } catch (err) {
                     Utils.toast("❌ Lỗi lưu ghi chú: " + err.message, "err");
                     btn.disabled = false;
@@ -624,20 +687,26 @@ window.Report_Action = {
     exportHouseCSV: () => {
         if (!window._tempReportIsDirector) return;
         const rows = window._tempReportHouseRows || [];
-        if (!rows.length) return Utils.toast("Chưa có dữ liệu sản xuất nhà!", "err");
-        let csv = '\uFEFF"Nhà Trồng","Mã Lô","Số Lượng Phôi (bịch)","Thời Gian Thu Hoạch","Số Ngày Thu","Sản Lượng (kg)","Năng Suất (g/bịch)","Năng Suất (kg/bịch)","Mùa Vụ","Nhận Định Hệ Thống","Ghi Chú Giám Đốc"\n';
+        if (!rows.length) return Utils.toast("Chưa có dữ liệu năng suất!", "err");
+        let csv = '\uFEFF"Nhà","Vụ","Thời Gian","Số Lượng Phôi (bịch)","Số Lượng Nấm (kg)","Năng Suất (g/bịch)","So Sánh Nhà Cao Nhất (%)","Chênh Lệch (g/bịch)","Ghi Chú"\n';
         rows.forEach(r => {
-            const timeRange = r.firstHarvestTs ? `${formatDateShort(r.firstHarvestTs)} - ${formatDateShort(r.lastHarvestTs)}` : 'Chưa thu';
+            const timeLabel = r.firstHvTs
+                ? `${formatDateShort(r.firstHvTs)} - ${formatDateShort(r.lastHvTs)}`
+                : `Lên phôi ${formatDateShort(r.startTs)}`;
             csv += [
-                toCSV(r.name), toCSV(r.currentBatch || '--'), toCSV(r.spawnQty), toCSV(timeRange),
-                toCSV(r.spanDays), toCSV(r.totalKg.toFixed(1)),
+                toCSV(r.houseName),
+                toCSV(`Vụ ${r.cycleNo}`),
+                toCSV(timeLabel),
+                toCSV(r.spawnQty),
+                toCSV(r.totalKg.toFixed(1)),
                 toCSV(r.yieldGramPerBag > 0 ? Math.round(r.yieldGramPerBag) : 0),
-                toCSV(r.yieldKgPerBag > 0 ? r.yieldKgPerBag.toFixed(3) : 0),
-                toCSV(r.seasonTag || r.autoSeason), toCSV(r.assessment), toCSV(r.directorNote || '')
+                toCSV(r.vsBestPct !== null ? `${r.vsBestPct.toFixed(1)}%` : '--'),
+                toCSV(r.diffGram !== null ? Math.round(r.diffGram) : '--'),
+                toCSV(r.note || '')
             ].join(',') + '\n';
         });
         const now = new Date();
-        downloadCSV(csv, `BaoCao_SanXuatNha_${now.getDate()}_${now.getMonth() + 1}_${now.getFullYear()}.csv`);
+        downloadCSV(csv, `BaoCao_NangSuat_CacVu_${now.getDate()}_${now.getMonth() + 1}_${now.getFullYear()}.csv`);
     },
     exportHRCSV: () => {
         if (!window._tempReportIsDirector) return;
@@ -685,26 +754,26 @@ export const Report = {
         const employees = Array.isArray(data.employees) ? data.employees : [];
         const tasks = Array.isArray(data.tasks) ? data.tasks : [];
 
-        const houseA = houses.find(h => ['nhà a', 'kho a', 'kho phôi', 'kho tổng', 'nuôi sợi'].some(n => (h.name || '').toLowerCase().includes(n)));
         const currentMonthKey = getMonthKey(Date.now());
         if (!selectedHRMonth) selectedHRMonth = currentMonthKey;
-        if (!selectedHouseMonth) selectedHouseMonth = currentMonthKey;
-
-        // Danh sách tháng có dữ liệu
-        const harvestMonthsSet = new Set([currentMonthKey]);
-        harvestLogs.forEach(l => { if (l.time) harvestMonthsSet.add(getMonthKey(l.time)); });
-        const harvestMonths = Array.from(harvestMonthsSet).sort((a, b) => b.localeCompare(a));
 
         const hrMonthsSet = new Set([currentMonthKey]);
         tasks.forEach(t => { if (t.time) hrMonthsSet.add(getMonthKey(t.time)); });
         const hrMonths = Array.from(hrMonthsSet).sort((a, b) => b.localeCompare(a));
 
-        // 1. Tính dữ liệu Sản xuất nhà
-        const houseStats = buildHouseProductionStats(houses, supplies, harvestLogs, houseA?.id, selectedHouseMode, selectedHouseMonth);
-        window._tempReportHouseRows = houseStats.rows;
+        // 1. Tính dữ liệu Năng suất (tất cả nhà & đầy đủ các vụ)
+        const houseReport = buildHouseCyclesReport(houses, supplies, harvestLogs);
+        let displayHouseRows = selectedHouseFilter === 'ALL'
+            ? houseReport.rows.slice()
+            : houseReport.rows.filter(r => r.houseId === selectedHouseFilter);
 
-        // 2. Tính dữ liệu Nuôi sợi
-        const allNuoiSoiStats = buildNuoiSoiStats(supplies, racks, houseA?.id);
+        if (selectedHouseSort === 'YIELD_DESC') {
+            displayHouseRows.sort((a, b) => b.yieldGramPerBag - a.yieldGramPerBag);
+        }
+        window._tempReportHouseRows = displayHouseRows;
+
+        // 2. Tính dữ liệu Nuôi sợi (toàn bộ lịch sử)
+        const allNuoiSoiStats = buildNuoiSoiStats(supplies, racks, houses);
         const filteredNuoiSoi = selectedNuoiSoiMonth === 'ALL'
             ? allNuoiSoiStats
             : allNuoiSoiStats.filter(m => m.monthKey === selectedNuoiSoiMonth);
@@ -714,134 +783,109 @@ export const Report = {
         const hrStats = buildHRMonthlyStats(employees, tasks, selectedHRMonth);
         window._tempReportHR = hrStats;
 
-        // --- THANH CHUYỂN 3 PHÂN MỤC BÁO CÁO ---
         const tabBtnClass = (key) => activeReportSubTab === key
             ? 'flex-1 py-2 text-[11px] font-black bg-indigo-600 text-white rounded-xl shadow-sm transition'
             : 'flex-1 py-2 text-[11px] font-bold text-slate-500 hover:text-indigo-600 rounded-xl transition';
 
         let bodyHtml = '';
 
-        // ==================== SUB-TAB 1: SẢN XUẤT TỪNG NHÀ ====================
+        // ==================== SUB-TAB 1: BẢNG NĂNG SUẤT ĐƠN GIẢN (ĐẦY ĐỦ CÁC VỤ) ====================
         if (activeReportSubTab === 'house') {
-            const seasonInsightItems = Object.entries(houseStats.seasonTotals)
-                .sort((a, b) => b[1].kg - a[1].kg)
-                .map(([name, info]) => {
-                    const avgPerDay = info.days.size > 0 ? (info.kg / info.days.size).toFixed(1) : '0';
-                    return `<div class="bg-white/80 border border-indigo-100 rounded-xl p-2 flex justify-between items-center text-[11px]">
-                        <span class="font-bold text-slate-700">${escapeHTML(name)}</span>
-                        <span class="font-black text-indigo-700">${info.kg.toFixed(1)} kg <span class="text-[9px] font-semibold text-slate-400">(${avgPerDay} kg/ngày hái)</span></span>
-                    </div>`;
-                }).join('');
+            const houseFilterOptions = `<option value="ALL" ${selectedHouseFilter === 'ALL' ? 'selected' : ''}>Tất cả nhà (${houseReport.rows.length} vụ)</option>` +
+                houseReport.prodHouses.map(h => `<option value="${h.id}" ${selectedHouseFilter === h.id ? 'selected' : ''}>${escapeHTML(h.name)}</option>`).join('');
 
-            const houseCardsHtml = houseStats.rows.length ? houseStats.rows.map(r => {
-                const timeText = r.firstHarvestTs
-                    ? `${formatDateShort(r.firstHarvestTs)} ➔ ${formatDateShort(r.lastHarvestTs)} (${r.spanDays} ngày / ${r.harvestSessions} phiên)`
-                    : 'Chưa phát sinh thu hoạch';
-                const detailStr = Object.entries(r.detailsMap).map(([k, v]) => `${escapeHTML(k)}: ${v.toFixed(1)}kg`).join(' • ');
-                const seasonDisplay = r.seasonTag || r.autoSeason;
+            const bestBanner = houseReport.bestRow
+                ? `<div class="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 flex justify-between items-center text-[11px]">
+                    <span class="font-bold text-amber-800">🏆 Cao nhất: <b>${escapeHTML(houseReport.bestRow.houseName)} - Vụ ${houseReport.bestRow.cycleNo}</b></span>
+                    <span class="font-black text-amber-700">${Math.round(houseReport.maxYieldGram)} g/bịch</span>
+                   </div>`
+                : '';
+
+            const tableRowsHtml = displayHouseRows.length ? displayHouseRows.map(r => {
+                const timeSub = r.firstHvTs
+                    ? `${formatDateShort(r.firstHvTs)}–${formatDateShort(r.lastHvTs)}`
+                    : `Phôi ${formatDateShort(r.startTs)}`;
+
+                let compareHtml = '<span class="text-slate-300">--</span>';
+                if (r.isBest) {
+                    compareHtml = `<div class="font-black text-amber-600">🏆 100%</div><div class="text-[9px] font-bold text-amber-500">Cao nhất</div>`;
+                } else if (r.vsBestPct !== null) {
+                    const colorCls = r.vsBestPct >= 85 ? 'text-green-600' : (r.vsBestPct >= 65 ? 'text-blue-600' : 'text-red-500');
+                    compareHtml = `<div class="font-black ${colorCls}">${r.vsBestPct.toFixed(1)}%</div><div class="text-[9px] text-slate-400">${Math.round(r.diffGram)}g</div>`;
+                }
 
                 return `
-                <div class="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 space-y-2">
-                    <div class="flex justify-between items-start gap-2 border-b border-slate-100 pb-2">
-                        <div>
-                            <div class="font-black text-sm text-slate-800 flex items-center gap-1.5">
-                                🏠 ${escapeHTML(r.name)}
-                                ${r.currentBatch ? `<span class="text-[9px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded font-bold">${escapeHTML(r.currentBatch)}</span>` : ''}
-                            </div>
-                            <div class="text-[10px] text-slate-500 mt-0.5">🗓️ Thu hoạch: <b>${timeText}</b></div>
+                <tr class="border-b border-slate-100 ${r.isBest ? 'bg-amber-50/40' : 'hover:bg-slate-50'} align-top">
+                    <td class="p-2">
+                        <div class="flex items-center gap-1">
+                            <span class="font-black text-slate-800">${escapeHTML(r.houseName)}</span>
+                            <span class="text-[9px] bg-indigo-50 text-indigo-700 font-bold px-1.5 py-0.5 rounded">Vụ ${r.cycleNo}</span>
+                            <button onclick="window.Report_Action.editCycleNote('${r.cycleKey}')" title="Ghi chú GĐ" class="text-[10px] ${r.note ? 'text-amber-500' : 'text-slate-300 hover:text-indigo-500'} ml-auto">
+                                <i class="fas fa-sticky-note"></i>
+                            </button>
                         </div>
-                        <button onclick="window.Report_Action.editHouseNote('${r.id}')" class="text-[10px] bg-indigo-50 active:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold px-2.5 py-1.5 rounded-lg whitespace-nowrap flex items-center gap-1">
-                            <i class="fas fa-pen"></i> Ghi chú GĐ
-                        </button>
-                    </div>
-
-                    <div class="grid grid-cols-3 gap-2 text-center">
-                        <div class="bg-slate-50 rounded-xl p-2 border border-slate-100">
-                            <div class="text-[9px] text-slate-400 font-bold uppercase">Số lượng phôi</div>
-                            <div class="text-sm font-black text-slate-800">${r.spawnQty > 0 ? r.spawnQty.toLocaleString() : '--'}</div>
-                            <div class="text-[9px] text-slate-400">bịch</div>
-                        </div>
-                        <div class="bg-green-50 rounded-xl p-2 border border-green-100">
-                            <div class="text-[9px] text-green-600 font-bold uppercase">Sản lượng nấm</div>
-                            <div class="text-sm font-black text-green-700">${r.totalKg.toFixed(1)}</div>
-                            <div class="text-[9px] text-green-600">kg</div>
-                        </div>
-                        <div class="bg-blue-50 rounded-xl p-2 border border-blue-100">
-                            <div class="text-[9px] text-blue-600 font-bold uppercase">Năng suất TB</div>
-                            <div class="text-sm font-black text-blue-700">${r.yieldGramPerBag > 0 ? Math.round(r.yieldGramPerBag) + 'g' : '--'}</div>
-                            <div class="text-[9px] text-blue-500">${r.yieldKgPerBag > 0 ? r.yieldKgPerBag.toFixed(2) + ' kg/bịch' : 'chưa có'}</div>
-                        </div>
-                    </div>
-
-                    ${detailStr ? `<div class="text-[10px] text-slate-500 bg-slate-50 px-2.5 py-1 rounded-lg">🍄 Chi tiết: ${detailStr}</div>` : ''}
-
-                    <div class="flex flex-wrap items-center justify-between gap-1.5 pt-1">
-                        <span class="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md">🌤️ ${escapeHTML(seasonDisplay)}</span>
-                        <span class="text-[10px] font-bold px-2 py-0.5 rounded-md ${r.badgeColor}">${escapeHTML(r.assessment)}</span>
-                    </div>
-
-                    ${r.directorNote ? `
-                    <div class="bg-amber-50/80 border border-amber-200 rounded-xl p-2.5 text-[11px] text-amber-900">
-                        <div class="flex justify-between items-center text-[9px] font-black text-amber-700 uppercase mb-0.5">
-                            <span>📌 Ghi chú theo dõi của Giám đốc</span>
-                            <span>${r.directorNoteTime ? formatDateShort(r.directorNoteTime) : ''}</span>
-                        </div>
-                        <div class="whitespace-pre-line">${escapeHTML(r.directorNote)}</div>
-                    </div>` : `
-                    <div onclick="window.Report_Action.editHouseNote('${r.id}')" class="border border-dashed border-slate-200 rounded-xl px-2.5 py-1.5 text-[10px] text-slate-400 italic cursor-pointer hover:border-indigo-300">
-                        + Chạm để bổ sung ghi chú theo dõi của Giám đốc cho nhà này...
-                    </div>`}
-                </div>`;
-            }).join('') : '<div class="text-center text-slate-400 text-xs py-8">Chưa có dữ liệu nhà trồng</div>';
+                        <div class="text-[9px] text-slate-400 mt-0.5">${timeSub}</div>
+                        ${r.note ? `<div class="text-[9px] text-amber-700 italic mt-0.5 line-clamp-2">📌 ${escapeHTML(r.note)}</div>` : ''}
+                    </td>
+                    <td class="p-2 text-right font-bold text-slate-700 whitespace-nowrap">${r.spawnQty > 0 ? r.spawnQty.toLocaleString() : '<span class="text-slate-300">--</span>'}</td>
+                    <td class="p-2 text-right font-black text-green-700 whitespace-nowrap">${r.totalKg > 0 ? r.totalKg.toFixed(1) : '<span class="text-slate-300">0</span>'}</td>
+                    <td class="p-2 text-right whitespace-nowrap">
+                        ${r.yieldGramPerBag > 0
+                            ? `<div class="font-black text-blue-700">${Math.round(r.yieldGramPerBag)}g</div><div class="text-[9px] text-slate-400">${r.yieldKgPerBag.toFixed(2)}kg</div>`
+                            : '<span class="text-slate-300">--</span>'}
+                    </td>
+                    <td class="p-2 text-right whitespace-nowrap">${compareHtml}</td>
+                </tr>`;
+            }).join('') : `<tr><td colspan="5" class="p-6 text-center text-slate-400 italic">Chưa có dữ liệu sản xuất nhà</td></tr>`;
 
             bodyHtml = `
-            <div class="space-y-3">
-                <div class="bg-white p-3 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap justify-between items-center gap-2">
+            <div class="space-y-2.5">
+                <div class="bg-white p-2.5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap justify-between items-center gap-1.5">
                     <div class="flex items-center gap-1.5 flex-wrap">
-                        <select onchange="window.Report_Action.setHouseMode(this.value)" class="text-[11px] font-bold bg-slate-100 text-slate-700 px-2.5 py-1.5 rounded-lg outline-none">
-                            <option value="CURRENT" ${selectedHouseMode === 'CURRENT' ? 'selected' : ''}>Chu kỳ hiện tại</option>
-                            <option value="ALL" ${selectedHouseMode === 'ALL' ? 'selected' : ''}>Toàn bộ lịch sử</option>
-                            <option value="MONTH" ${selectedHouseMode === 'MONTH' ? 'selected' : ''}>Theo tháng thu hoạch</option>
+                        <select onchange="window.Report_Action.setHouseFilter(this.value)" class="text-[10px] font-bold bg-slate-100 text-slate-700 px-2 py-1.5 rounded-lg outline-none">
+                            ${houseFilterOptions}
                         </select>
-                        ${selectedHouseMode === 'MONTH' ? `
-                        <select onchange="window.Report_Action.setHouseMonth(this.value)" class="text-[11px] font-bold bg-blue-50 text-blue-700 px-2.5 py-1.5 rounded-lg outline-none border border-blue-200">
-                            ${harvestMonths.map(m => `<option value="${m}" ${selectedHouseMonth === m ? 'selected' : ''}>${formatMonthLabel(m)}</option>`).join('')}
-                        </select>` : ''}
+                        <select onchange="window.Report_Action.setHouseSort(this.value)" class="text-[10px] font-bold bg-blue-50 text-blue-700 px-2 py-1.5 rounded-lg outline-none border border-blue-200">
+                            <option value="HOUSE" ${selectedHouseSort === 'HOUSE' ? 'selected' : ''}>Xếp theo Nhà & Vụ</option>
+                            <option value="YIELD_DESC" ${selectedHouseSort === 'YIELD_DESC' ? 'selected' : ''}>Năng suất cao → thấp</option>
+                        </select>
                     </div>
-                    <button onclick="window.Report_Action.exportHouseCSV()" class="text-[10px] font-bold bg-green-600 active:bg-green-700 text-white px-3 py-1.5 rounded-lg shadow-sm flex items-center gap-1">
-                        <i class="fas fa-file-excel"></i> Xuất Excel
+                    <button onclick="window.Report_Action.exportHouseCSV()" class="text-[10px] font-bold bg-green-600 active:bg-green-700 text-white px-2.5 py-1.5 rounded-lg shadow-sm flex items-center gap-1">
+                        <i class="fas fa-file-excel"></i> Excel
                     </button>
                 </div>
 
-                <div class="grid grid-cols-3 gap-2">
-                    <div class="bg-white p-2.5 rounded-xl border border-slate-200 text-center shadow-sm">
-                        <div class="text-[9px] text-slate-400 font-bold uppercase">Tổng Phôi</div>
-                        <div class="text-sm font-black text-slate-800">${houseStats.totalBagsAll.toLocaleString()}</div>
+                ${bestBanner}
+
+                <div class="bg-white rounded-2xl border border-indigo-200 shadow-sm overflow-hidden">
+                    <div class="overflow-x-auto max-h-[65vh] overflow-y-auto">
+                        <table class="w-full text-left border-collapse text-[11px]">
+                            <thead class="sticky top-0 bg-slate-100 text-slate-600 uppercase text-[10px] z-10 border-b border-slate-200">
+                                <tr>
+                                    <th class="p-2 whitespace-nowrap">Nhà / Vụ</th>
+                                    <th class="p-2 text-right whitespace-nowrap">SL Phôi</th>
+                                    <th class="p-2 text-right whitespace-nowrap">SL Nấm (kg)</th>
+                                    <th class="p-2 text-right whitespace-nowrap">Năng suất</th>
+                                    <th class="p-2 text-right whitespace-nowrap">So cao nhất</th>
+                                </tr>
+                            </thead>
+                            <tbody>${tableRowsHtml}</tbody>
+                        </table>
                     </div>
-                    <div class="bg-white p-2.5 rounded-xl border border-green-200 text-center shadow-sm">
-                        <div class="text-[9px] text-green-600 font-bold uppercase">Tổng Sản Lượng</div>
-                        <div class="text-sm font-black text-green-700">${houseStats.totalKgAll.toFixed(1)} kg</div>
-                    </div>
-                    <div class="bg-white p-2.5 rounded-xl border border-blue-200 text-center shadow-sm">
-                        <div class="text-[9px] text-blue-600 font-bold uppercase">TB Toàn Trại</div>
-                        <div class="text-sm font-black text-blue-700">${houseStats.farmAvgGram > 0 ? Math.round(houseStats.farmAvgGram) + ' g/bịch' : '--'}</div>
+                    <div class="px-3 py-1.5 bg-slate-50 border-t border-slate-100 text-[9px] text-slate-500 italic">
+                        * Năng suất = kg nấm / số bịch phôi. Bấm biểu tượng ghi chú ở từng vụ để thêm theo dõi riêng của Giám đốc.
                     </div>
                 </div>
-
-                ${seasonInsightItems ? `
-                <div class="bg-gradient-to-br from-indigo-50 to-blue-50 p-3 rounded-2xl border border-indigo-200 space-y-1.5">
-                    <div class="text-[10px] font-black text-indigo-800 uppercase tracking-wide">📊 So sánh sản lượng theo mùa vụ (toàn bộ dữ liệu)</div>
-                    <div class="space-y-1">${seasonInsightItems}</div>
-                </div>` : ''}
-
-                <div class="space-y-3">${houseCardsHtml}</div>
             </div>`;
         }
 
         // ==================== SUB-TAB 2: THỐNG KÊ KHU NUÔI SỢI ====================
         else if (activeReportSubTab === 'nuoisoi') {
-            const nsMonthOptions = `<option value="ALL" ${selectedNuoiSoiMonth === 'ALL' ? 'selected' : ''}>Tất cả tháng</option>` +
+            const nsMonthOptions = `<option value="ALL" ${selectedNuoiSoiMonth === 'ALL' ? 'selected' : ''}>Tất cả (${allNuoiSoiStats.length} tháng)</option>` +
                 allNuoiSoiStats.map(m => `<option value="${m.monthKey}" ${selectedNuoiSoiMonth === m.monthKey ? 'selected' : ''}>${formatMonthLabel(m.monthKey)}</option>`).join('');
+
+            const oldestMonth = allNuoiSoiStats.length ? formatMonthLabel(allNuoiSoiStats[allNuoiSoiStats.length - 1].monthKey) : '--';
+            const newestMonth = allNuoiSoiStats.length ? formatMonthLabel(allNuoiSoiStats[0].monthKey) : '--';
 
             const statsRowsHtml = filteredNuoiSoi.length ? filteredNuoiSoi.map(m => {
                 const batchListHtml = m.batches.length ? m.batches.map(b => {
@@ -894,9 +938,12 @@ export const Report = {
             bodyHtml = `
             <div class="bg-white rounded-2xl border border-blue-200 shadow-sm overflow-hidden">
                 <div class="bg-gradient-to-r from-blue-700 to-blue-600 px-3 py-2.5 flex flex-wrap justify-between items-center gap-2">
-                    <span class="text-white font-black text-xs uppercase tracking-wide flex items-center gap-1.5">
-                        <i class="fas fa-boxes"></i> THỐNG KÊ KHU NUÔI SỢI
-                    </span>
+                    <div>
+                        <span class="text-white font-black text-xs uppercase tracking-wide flex items-center gap-1.5">
+                            <i class="fas fa-boxes"></i> THỐNG KÊ KHU NUÔI SỢI
+                        </span>
+                        <div class="text-[9px] text-blue-100 mt-0.5">Dữ liệu hiện có: ${oldestMonth} ➔ ${newestMonth} (${supplies.length.toLocaleString()} phiếu)</div>
+                    </div>
                     <div class="flex items-center gap-1.5">
                         <select onchange="window.Report_Action.setNuoiSoiMonth(this.value)" class="text-[10px] font-bold bg-white text-blue-800 px-2 py-1 rounded-lg outline-none shadow-sm">
                             ${nsMonthOptions}
@@ -921,7 +968,7 @@ export const Report = {
                     </table>
                 </div>
                 <div class="px-3 py-2 bg-slate-50 border-t border-slate-100 text-[9px] text-slate-500 italic">
-                    * Tỷ lệ % tính riêng theo từng mã lô đã lọc (Đạt + TD + Nhiễm = 100%), sau đó lấy trung bình cộng các lô trong tháng.
+                    * Quét toàn bộ lịch sử nhập/xuất/hủy từ bảng supplies. Tỷ lệ tính theo từng mã lô đã lọc (Đạt + TD + Nhiễm = 100%) rồi lấy trung bình tháng.
                 </div>
             </div>`;
         }
@@ -1024,7 +1071,7 @@ export const Report = {
                     <div class="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center text-xl">📊</div>
                 </div>
                 <div class="mt-3 bg-white/15 p-1 rounded-xl flex gap-1">
-                    <button onclick="window.Report_Action.switchTab('house')" class="${tabBtnClass('house')}">🏠 Sản Xuất Nhà</button>
+                    <button onclick="window.Report_Action.switchTab('house')" class="${tabBtnClass('house')}">🏠 Năng Suất</button>
                     <button onclick="window.Report_Action.switchTab('nuoisoi')" class="${tabBtnClass('nuoisoi')}">📦 Nuôi Sợi</button>
                     <button onclick="window.Report_Action.switchTab('hr')" class="${tabBtnClass('hr')}">👥 Chấm Công</button>
                 </div>
