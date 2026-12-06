@@ -5,7 +5,11 @@ let activeReportSubTab = 'house'; // 'house' | 'nuoisoi' | 'hr'
 let selectedNuoiSoiMonth = 'ALL';
 let selectedHouseFilter = 'ALL';
 let selectedHouseSort = 'HOUSE'; // 'HOUSE' | 'YIELD_DESC'
+let hideExcludedHouses = true;
 let selectedHRMonth = '';
+
+// Ngưỡng sinh học tối đa hợp lệ (2.000 g = 2 kg/bịch). Vượt mức này tự động đánh dấu lệch dữ liệu
+const MAX_VALID_YIELD_GRAM = 2000;
 
 const isDirectorUser = (user) => {
     const role = (user?.role || '').toLowerCase();
@@ -23,7 +27,7 @@ const parseTimestamp = (val) => {
     if (!val) return null;
     if (typeof val === 'number') {
         if (!Number.isFinite(val) || val <= 0) return null;
-        return val < 1e12 ? val * 1000 : val; // Hỗ trợ cả giây và mili-giây
+        return val < 1e12 ? val * 1000 : val;
     }
     if (typeof val === 'object') {
         if (typeof val.toMillis === 'function') return val.toMillis();
@@ -90,7 +94,6 @@ const downloadCSV = (csvContent, fileName) => {
 
 const toCSV = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
 
-// Nhận diện toàn bộ các kho / nhà nuôi sợi (không chỉ 1 nhà duy nhất)
 const getNurseryHouseIds = (houses) => {
     const ids = new Set(['KHO_TONG', 'KHO', 'NUOISOI', 'NUOI_SOI', 'NGUON', '']);
     const keywords = ['nhà a', 'nha a', 'kho a', 'kho phôi', 'kho phoi', 'kho tổng', 'kho tong', 'nuôi sợi', 'nuoi soi', 'nhà ươm', 'nha uom'];
@@ -104,8 +107,34 @@ const getNurseryHouseIds = (houses) => {
     return ids;
 };
 
+// Tính sản lượng nấm thật của 1 phiếu nhập kho: CHỈ GỘP NHÓM 1 (Nấm tươi) + NHÓM 2 (Phụ phẩm)
+const getHarvestYieldKg = (log, productGroupMap) => {
+    if (!log) return 0;
+    if (log.yieldKg !== undefined && log.yieldKg !== null && Number.isFinite(Number(log.yieldKg))) {
+        return Math.max(0, Number(log.yieldKg));
+    }
+    if (log.details && typeof log.details === 'object' && Object.keys(log.details).length > 0) {
+        let sum = 0;
+        Object.entries(log.details).forEach(([code, qty]) => {
+            const q = Number(qty) || 0;
+            if (q <= 0) return;
+            const cKey = normalizeKey(code);
+            const grp = productGroupMap[cKey];
+            if (grp !== undefined) {
+                if (grp === '1' || grp === '2') sum += q;
+            } else {
+                // Mã cũ không còn trong danh mục products: loại trừ từ khóa sơ chế / vật tư
+                const isNonYield = /(TUI|HOP|THUNG|TEM|NHAN|BICH|PHOI|SAY|KHO|TRA|SNACK|BOT|VATTU|KHAY|DAY|KEO|MANG|GHIM|BAOBI|CHAI|BOX|BAG|SOCHE)/i.test(cKey);
+                if (!isNonYield) sum += q;
+            }
+        });
+        return sum;
+    }
+    return Math.max(0, Number(log.total) || 0);
+};
+
 // ============================================================================
-// 1. LOGIC THỐNG KÊ KHU NUÔI SỢI (QUÉT ĐỦ TOÀN BỘ LỊCH SỬ TỪ ĐẦU)
+// 1. LOGIC THỐNG KÊ KHU NUÔI SỢI (QUÉT ĐỦ TOÀN BỘ LỊCH SỬ)
 // ============================================================================
 const getBaseBatchLabel = (l, fallbackMonthKey) => {
     if (l.sourceBatch && String(l.sourceBatch).trim()) return String(l.sourceBatch).toUpperCase().trim();
@@ -143,17 +172,14 @@ const isNuoiSoiLog = (l, nurseryIds, growingHouseIds) => {
     const fromNorm = normalizeKey(fromVal);
     const hasNuoiSoiMeta = Boolean(l.rackId) || Boolean(l.sourceBatch);
 
-    // Mọi lệnh NHẬP phôi trong bảng supplies đều được tính để không sót dữ liệu cũ
     if (type === 'IMPORT') return true;
 
-    // Lệnh XUẤT: nhận mọi lệnh xuất từ kho/nuôi sợi hoặc kho cũ (chỉ loại khi xuất từ nhà trồng nấm sang nhà khác không có meta nuôi sợi)
     if (type === 'EXPORT') {
         if (hasNuoiSoiMeta || !fromVal || nurseryIds.has(fromVal) || nurseryIds.has(fromNorm)) return true;
         if (/(?:TD|D)-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper)) return true;
         return !growingHouseIds.has(fromVal);
     }
 
-    // Lệnh HỦY/NHIỄM: nhận mọi lệnh hủy từ kho/nuôi sợi, lệnh không ghi nguồn, hoặc mang mã HUY- của nuôi sợi
     if (type === 'DESTROY') {
         if (hasNuoiSoiMeta || !fromVal || nurseryIds.has(fromVal) || nurseryIds.has(fromNorm)) return true;
         if (/HUY-\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/.test(codeUpper)) return true;
@@ -173,7 +199,6 @@ const buildNuoiSoiStats = (supplies, racks, houses) => {
 
     const validLogs = (Array.isArray(supplies) ? supplies : []).filter(l => isNuoiSoiLog(l, nurseryIds, growingHouseIds));
 
-    // Ghi nhận tồn thực tế đang còn trên giàn
     const rackStockByKey = {};
     (Array.isArray(racks) ? racks : []).forEach(r => {
         const bMap = { ...(r.batches || {}) };
@@ -288,7 +313,7 @@ const buildNuoiSoiStats = (supplies, racks, houses) => {
 };
 
 // ============================================================================
-// 2. LOGIC BÁO CÁO NĂNG SUẤT ĐƠN GIẢN — ĐẦY ĐỦ CÁC VỤ CỦA TỪNG NHÀ
+// 2. LOGIC BÁO CÁO NĂNG SUẤT — CHỈ TÍNH NHÓM 1 (NẤM TƯƠI) + NHÓM 2 (PHỤ PHẨM)
 // ============================================================================
 const matchHarvestToHouse = (log, house) => {
     const areaNorm = normalizeKey(log.area);
@@ -306,13 +331,18 @@ const matchSupplyToHouse = (log, house) => {
     return toVal === house.id || normalizeKey(toVal) === normalizeKey(house.name);
 };
 
-const buildHouseCyclesReport = (houses, supplies, harvestLogs) => {
+const buildHouseCyclesReport = (houses, supplies, harvestLogs, products) => {
+    const productGroupMap = {};
+    (Array.isArray(products) ? products : []).forEach(p => {
+        if (p.code) productGroupMap[normalizeKey(p.code)] = String(p.group || '').trim();
+    });
+
     const nurseryIds = getNurseryHouseIds(houses);
     const prodHouses = (Array.isArray(houses) ? houses : [])
         .filter(h => {
             const isNursery = nurseryIds.has(h.id) || nurseryIds.has(normalizeKey(h.name));
             if (!isNursery) return true;
-            return harvestLogs.some(l => matchHarvestToHouse(l, h));
+            return harvestLogs.some(l => matchHarvestToHouse(l, h) && getHarvestYieldKg(l, productGroupMap) > 0);
         })
         .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'vi', { numeric: true }));
 
@@ -326,14 +356,17 @@ const buildHouseCyclesReport = (houses, supplies, harvestLogs) => {
             .sort((a, b) => a._ts - b._ts);
 
         const houseHarvests = (Array.isArray(harvestLogs) ? harvestLogs : [])
-            .filter(l => matchHarvestToHouse(l, h) && Number(l.total) > 0)
-            .map(l => ({ ...l, _ts: parseTimestamp(l.time || l.date || l.createdAt) || 0 }))
-            .filter(l => l._ts > 0)
+            .filter(l => matchHarvestToHouse(l, h))
+            .map(l => ({
+                ...l,
+                _ts: parseTimestamp(l.time || l.date || l.createdAt) || 0,
+                _yieldKg: getHarvestYieldKg(l, productGroupMap)
+            }))
+            .filter(l => l._ts > 0 && l._yieldKg > 0)
             .sort((a, b) => a._ts - b._ts);
 
         const cycles = [];
 
-        // Bước 1: Tách các vụ dựa trên lịch sử xuất phôi vào nhà
         if (exportsToHouse.length > 0) {
             let current = null;
             exportsToHouse.forEach(exp => {
@@ -342,33 +375,31 @@ const buildHouseCyclesReport = (houses, supplies, harvestLogs) => {
                         startTs: exp._ts,
                         lastExportTs: exp._ts,
                         spawnQty: Number(exp.qty) || 0,
-                        batches: new Set(exp.code ? [String(exp.code).toUpperCase().trim()] : []),
+                        exportLogs: [exp],
                         harvests: []
                     };
                 } else {
                     const gapDays = (exp._ts - current.lastExportTs) / 86400000;
                     const hadHarvestInBetween = houseHarvests.some(hv => hv._ts > current.startTs && hv._ts < exp._ts);
-                    // Tách vụ mới nếu cách đợt lên phôi trước > 45 ngày, hoặc đã hái nấm xong rồi > 25 ngày sau lên phôi mới
                     if (gapDays > 45 || (hadHarvestInBetween && gapDays > 25)) {
                         cycles.push(current);
                         current = {
                             startTs: exp._ts,
                             lastExportTs: exp._ts,
                             spawnQty: Number(exp.qty) || 0,
-                            batches: new Set(exp.code ? [String(exp.code).toUpperCase().trim()] : []),
+                            exportLogs: [exp],
                             harvests: []
                         };
                     } else {
                         current.lastExportTs = exp._ts;
                         current.spawnQty += Number(exp.qty) || 0;
-                        if (exp.code) current.batches.add(String(exp.code).toUpperCase().trim());
+                        current.exportLogs.push(exp);
                     }
                 }
             });
             if (current) cycles.push(current);
         }
 
-        // Bước 2: Gắn các log thu hoạch vào đúng vụ (và tách riêng các vụ cũ trước khi có log xuất phôi)
         const earlyHarvests = [];
         houseHarvests.forEach(hv => {
             if (cycles.length === 0 || hv._ts < cycles[0].startTs - 7 * 86400000) {
@@ -383,7 +414,6 @@ const buildHouseCyclesReport = (houses, supplies, harvestLogs) => {
             }
         });
 
-        // Tách các vụ cũ (chưa có log xuất phôi) theo khoảng nghỉ > 40 ngày giữa 2 đợt hái
         const earlyCycles = [];
         if (earlyHarvests.length > 0) {
             let curEarly = null;
@@ -393,7 +423,7 @@ const buildHouseCyclesReport = (houses, supplies, harvestLogs) => {
                         startTs: hv._ts,
                         lastExportTs: hv._ts,
                         spawnQty: 0,
-                        batches: new Set(),
+                        exportLogs: [],
                         harvests: [hv]
                     };
                 } else {
@@ -404,7 +434,7 @@ const buildHouseCyclesReport = (houses, supplies, harvestLogs) => {
                             startTs: hv._ts,
                             lastExportTs: hv._ts,
                             spawnQty: 0,
-                            batches: new Set(),
+                            exportLogs: [],
                             harvests: [hv]
                         };
                     } else {
@@ -416,38 +446,59 @@ const buildHouseCyclesReport = (houses, supplies, harvestLogs) => {
         }
 
         const combined = [...earlyCycles, ...cycles];
+        const houseBatchQty = Number(h.batchQty) || 0;
 
-        // Nếu nhà chưa có log xuất phôi hay thu hoạch nào nhưng đang có batchQty hiện tại
-        if (combined.length === 0 && (Number(h.batchQty) || 0) > 0) {
+        if (combined.length === 0 && houseBatchQty > 0) {
             combined.push({
                 startTs: Date.now(),
                 lastExportTs: Date.now(),
-                spawnQty: Number(h.batchQty) || 0,
-                batches: new Set(h.currentBatch ? [String(h.currentBatch).toUpperCase().trim()] : []),
+                spawnQty: houseBatchQty,
+                exportLogs: [],
                 harvests: []
             });
         }
 
-        // Nếu vụ cuối cùng chưa có spawnQty từ log xuất thì lấy dự phòng từ h.batchQty
-        if (combined.length > 0) {
+        if (combined.length > 0 && houseBatchQty > 0) {
             const lastC = combined[combined.length - 1];
-            if (lastC.spawnQty <= 0 && (Number(h.batchQty) || 0) > 0) {
-                lastC.spawnQty = Number(h.batchQty) || 0;
+            if (lastC.spawnQty <= 0 || (combined.length === 1 && houseBatchQty > lastC.spawnQty) || (lastC.spawnQty < 20 && houseBatchQty >= 50)) {
+                lastC.spawnQty = houseBatchQty;
+                lastC.usedBatchQtyFallback = true;
             }
         }
 
         const cycleNotesMap = (h.cycleNotes && typeof h.cycleNotes === 'object') ? h.cycleNotes : {};
+        const cycleMetaMap = (h.cycleMeta && typeof h.cycleMeta === 'object') ? h.cycleMeta : {};
 
         combined.forEach((cy, idx) => {
             const cycleNo = idx + 1;
             const cycleKey = `${h.id}__v${cycleNo}`;
-            const totalKg = cy.harvests.reduce((s, l) => s + (Number(l.total) || 0), 0);
+            const meta = cycleMetaMap[cycleKey] || {};
+            const isLatest = idx === combined.length - 1;
+
+            const autoSpawnQty = cy.spawnQty;
+            const manualSpawnQty = Number(meta.manualSpawnQty) > 0 ? Number(meta.manualSpawnQty) : 0;
+            const spawnQty = manualSpawnQty > 0 ? manualSpawnQty : autoSpawnQty;
+            const excluded = Boolean(meta.excluded || h.excludeFromYield);
+
+            const totalKg = cy.harvests.reduce((s, l) => s + l._yieldKg, 0);
             const firstHvTs = cy.harvests.length ? cy.harvests[0]._ts : null;
             const lastHvTs = cy.harvests.length ? cy.harvests[cy.harvests.length - 1]._ts : null;
-            const yieldKgPerBag = (cy.spawnQty > 0 && totalKg > 0) ? (totalKg / cy.spawnQty) : 0;
+
+            const yieldKgPerBag = (spawnQty > 0 && totalKg > 0) ? (totalKg / spawnQty) : 0;
             const yieldGramPerBag = yieldKgPerBag * 1000;
-            const isLatest = idx === combined.length - 1;
+            const isAnomaly = !excluded && yieldGramPerBag > MAX_VALID_YIELD_GRAM;
+
             const note = cycleNotesMap[cycleKey] || (isLatest ? (h.directorNote || '') : '');
+
+            const topHarvestLogs = cy.harvests
+                .slice()
+                .sort((a, b) => b._yieldKg - a._yieldKg)
+                .slice(0, 5)
+                .map(x => ({ time: x._ts, total: x._yieldKg, user: x.user || '' }));
+
+            const exportSummary = cy.exportLogs.slice(0, 6).map(x => ({
+                time: x._ts, qty: Number(x.qty) || 0, code: x.code || ''
+            }));
 
             allCycles.push({
                 cycleKey,
@@ -458,31 +509,50 @@ const buildHouseCyclesReport = (houses, supplies, harvestLogs) => {
                 startTs: cy.startTs,
                 firstHvTs,
                 lastHvTs,
-                spawnQty: cy.spawnQty,
+                spawnQty,
+                autoSpawnQty,
+                manualSpawnQty,
+                usedBatchQtyFallback: Boolean(cy.usedBatchQtyFallback),
                 totalKg,
+                harvestCount: cy.harvests.length,
                 yieldKgPerBag,
                 yieldGramPerBag,
-                note
+                isAnomaly,
+                excluded,
+                note,
+                topHarvestLogs,
+                exportSummary
             });
         });
     });
 
-    // Tìm nhà/vụ có năng suất cao nhất
+    const validYieldRows = allCycles.filter(r => !r.excluded && !r.isAnomaly && r.spawnQty > 0 && r.totalKg > 0);
+    const anomalyCount = allCycles.filter(r => r.isAnomaly).length;
+    const excludedCount = allCycles.filter(r => r.excluded).length;
+
     let maxYieldGram = 0;
     let bestRow = null;
-    allCycles.forEach(r => {
+    validYieldRows.forEach(r => {
         if (r.yieldGramPerBag > maxYieldGram) {
             maxYieldGram = r.yieldGramPerBag;
             bestRow = r;
         }
     });
 
+    const sumValidKg = validYieldRows.reduce((s, r) => s + r.totalKg, 0);
+    const sumValidBags = validYieldRows.reduce((s, r) => s + r.spawnQty, 0);
+    const weightedAvgGram = sumValidBags > 0 ? (sumValidKg / sumValidBags) * 1000 : 0;
+
+    const simpleAvgGram = validYieldRows.length > 0
+        ? validYieldRows.reduce((s, r) => s + r.yieldGramPerBag, 0) / validYieldRows.length
+        : 0;
+
     const rows = allCycles.map(r => {
         let vsBestPct = null;
         let diffGram = null;
         let isBest = false;
 
-        if (maxYieldGram > 0 && r.yieldGramPerBag > 0) {
+        if (!r.excluded && !r.isAnomaly && maxYieldGram > 0 && r.yieldGramPerBag > 0) {
             vsBestPct = (r.yieldGramPerBag / maxYieldGram) * 100;
             diffGram = r.yieldGramPerBag - maxYieldGram;
             isBest = Math.abs(r.yieldGramPerBag - maxYieldGram) < 0.05;
@@ -490,7 +560,17 @@ const buildHouseCyclesReport = (houses, supplies, harvestLogs) => {
         return { ...r, vsBestPct, diffGram, isBest };
     });
 
-    return { prodHouses, rows, maxYieldGram, bestRow };
+    return {
+        prodHouses,
+        rows,
+        maxYieldGram,
+        bestRow,
+        weightedAvgGram,
+        simpleAvgGram,
+        validCount: validYieldRows.length,
+        anomalyCount,
+        excludedCount
+    };
 };
 
 // ============================================================================
@@ -620,28 +700,67 @@ window.Report_Action = {
         selectedHouseSort = val || 'HOUSE';
         if (window._tempReportArgs) Report.render(window._tempReportArgs.data, window._tempReportArgs.user);
     },
+    toggleHideExcluded: () => {
+        if (!window._tempReportIsDirector) return;
+        hideExcludedHouses = !hideExcludedHouses;
+        if (window._tempReportArgs) Report.render(window._tempReportArgs.data, window._tempReportArgs.user);
+    },
     setHRMonth: (val) => {
         if (!window._tempReportIsDirector) return;
         selectedHRMonth = val;
         if (window._tempReportArgs) Report.render(window._tempReportArgs.data, window._tempReportArgs.user);
     },
-    editCycleNote: (cycleKey) => {
-        if (!window._tempReportIsDirector) return Utils.toast("Chỉ Giám đốc mới có quyền ghi chú!", "err");
-        const row = (window._tempReportHouseRows || []).find(r => r.cycleKey === cycleKey);
+    editCycleNote: (cycleKeyEnc) => {
+        if (!window._tempReportIsDirector) return Utils.toast("Chỉ Giám đốc mới có quyền chỉnh sửa!", "err");
+        const cycleKey = decodeURIComponent(cycleKeyEnc);
+        const row = (window._tempReportAllHouseRows || []).find(r => r.cycleKey === cycleKey);
         if (!row) return;
 
-        Utils.modal(`GHI CHÚ - ${escapeHTML(row.houseName)} (VỤ ${row.cycleNo})`, `
-            <div class="space-y-3 text-left">
+        const expHtml = row.exportSummary.length
+            ? row.exportSummary.map(e => `<div class="flex justify-between"><span>${formatDateShort(e.time)} ${e.code ? `(${escapeHTML(e.code)})` : ''}</span><b>${e.qty.toLocaleString()} bịch</b></div>`).join('')
+            : '<div class="italic text-slate-400">Không có log xuất phôi trong supplies</div>';
+
+        const hvHtml = row.topHarvestLogs.length
+            ? row.topHarvestLogs.map(h => `<div class="flex justify-between"><span>${formatDateShort(h.time)} ${h.user ? `(${escapeHTML(h.user)})` : ''}</span><b class="${h.total >= 300 ? 'text-red-600' : 'text-green-700'}">${h.total.toFixed(1)} kg</b></div>`).join('')
+            : '<div class="italic text-slate-400">Chưa có phiếu thu nấm (N1+N2)</div>';
+
+        Utils.modal(`CHI TIẾT & ĐIỀU CHỈNH - ${escapeHTML(row.houseName)} (VỤ ${row.cycleNo})`, `
+            <div class="space-y-3 text-left max-h-[70vh] overflow-y-auto pr-1">
+                ${row.isAnomaly ? `<div class="bg-red-50 border border-red-200 rounded-xl p-2.5 text-[11px] text-red-700 font-bold">⚠️ Vụ này đang tính ra ${Math.round(row.yieldGramPerBag).toLocaleString()} g/bịch (vượt ngưỡng ${MAX_VALID_YIELD_GRAM}g/bịch) nên đã tự động loại khỏi mốc Cao nhất & TB. Kiểm tra số phôi hoặc phiếu thu hoạch bên dưới để điều chỉnh.</div>` : ''}
+
                 <div class="bg-slate-50 p-2.5 rounded-xl border border-slate-200 text-[11px] space-y-1">
-                    <div class="flex justify-between"><span class="text-slate-500">Số lượng phôi:</span><b>${row.spawnQty > 0 ? row.spawnQty.toLocaleString() + ' bịch' : '--'}</b></div>
-                    <div class="flex justify-between"><span class="text-slate-500">Số lượng nấm:</span><b class="text-green-700">${row.totalKg.toFixed(1)} kg</b></div>
-                    <div class="flex justify-between"><span class="text-slate-500">Năng suất:</span><b class="text-blue-700">${row.yieldGramPerBag > 0 ? Math.round(row.yieldGramPerBag) + ' g/bịch' : '--'}</b></div>
+                    <div class="flex justify-between"><span class="text-slate-500">SL phôi hệ thống đếm:</span><b>${row.autoSpawnQty.toLocaleString()} bịch</b></div>
+                    <div class="flex justify-between"><span class="text-slate-500">Tổng nấm N1+N2 (${row.harvestCount} phiếu):</span><b class="text-green-700">${row.totalKg.toFixed(1)} kg</b></div>
+                    <div class="flex justify-between"><span class="text-slate-500">Năng suất đang hiển thị:</span><b class="text-blue-700">${row.yieldGramPerBag > 0 ? Math.round(row.yieldGramPerBag).toLocaleString() + ' g/bịch' : '--'}</b></div>
                 </div>
+
+                <div class="grid grid-cols-2 gap-2 text-[10px]">
+                    <div class="bg-white p-2 rounded-xl border border-slate-200">
+                        <div class="font-black text-slate-500 uppercase mb-1">Log xuất phôi vào nhà</div>
+                        <div class="space-y-0.5">${expHtml}</div>
+                    </div>
+                    <div class="bg-white p-2 rounded-xl border border-slate-200">
+                        <div class="font-black text-slate-500 uppercase mb-1">Phiếu thu lớn nhất (N1+N2)</div>
+                        <div class="space-y-0.5">${hvHtml}</div>
+                    </div>
+                </div>
+
+                <div class="border-t border-dashed border-slate-200 pt-2">
+                    <label class="block text-[10px] font-bold text-blue-700 uppercase mb-1">Điều chỉnh SL phôi chuẩn của vụ (để trống = dùng tự động):</label>
+                    <input type="number" id="gd-manual-spawn" value="${row.manualSpawnQty > 0 ? row.manualSpawnQty : ''}" placeholder="VD: 1500 (nếu log cũ bị thiếu)" class="w-full p-2 border border-slate-300 rounded-xl text-xs font-bold outline-none focus:border-blue-500">
+                </div>
+
+                <label class="flex items-center gap-2 bg-orange-50 border border-orange-200 p-2.5 rounded-xl cursor-pointer">
+                    <input type="checkbox" id="gd-exclude-cycle" ${row.excluded ? 'checked' : ''} class="w-4 h-4">
+                    <span class="text-[11px] font-bold text-orange-800">Loại trừ vụ này khỏi thống kê (vụ test / điểm xuất bán phôi)</span>
+                </label>
+
                 <div>
                     <label class="block text-[10px] font-bold text-slate-500 uppercase mb-1">Ghi chú theo dõi của Giám đốc:</label>
-                    <textarea id="gd-cycle-note" rows="4" class="w-full p-2.5 border border-slate-300 rounded-xl text-xs outline-none focus:border-blue-500" placeholder="Nhập nhận xét mùa vụ, chất lượng phôi, lưu ý...">${escapeHTML(row.note)}</textarea>
+                    <textarea id="gd-cycle-note" rows="3" class="w-full p-2.5 border border-slate-300 rounded-xl text-xs outline-none focus:border-blue-500" placeholder="Nhập nhận xét mùa vụ, chất lượng phôi, lưu ý...">${escapeHTML(row.note)}</textarea>
                 </div>
-                <button id="btn-save-cycle-note" class="w-full py-2.5 bg-blue-600 active:bg-blue-700 text-white font-bold rounded-xl text-xs shadow-md">LƯU GHI CHÚ</button>
+
+                <button id="btn-save-cycle-note" class="w-full py-2.5 bg-blue-600 active:bg-blue-700 text-white font-bold rounded-xl text-xs shadow-md">LƯU ĐIỀU CHỈNH & GHI CHÚ</button>
             </div>
         `, []);
 
@@ -651,17 +770,29 @@ window.Report_Action = {
                 try {
                     btn.disabled = true;
                     const noteVal = document.getElementById('gd-cycle-note').value.trim();
+                    const manualSpawn = Number(document.getElementById('gd-manual-spawn').value) || 0;
+                    const isExcluded = Boolean(document.getElementById('gd-exclude-cycle').checked);
+
                     const houseDoc = (window._tempReportArgs?.data?.houses || []).find(h => h.id === row.houseId) || {};
                     const nextCycleNotes = { ...(houseDoc.cycleNotes || {}), [cycleKey]: noteVal };
+                    const nextCycleMeta = {
+                        ...(houseDoc.cycleMeta || {}),
+                        [cycleKey]: {
+                            manualSpawnQty: manualSpawn > 0 ? manualSpawn : 0,
+                            excluded: isExcluded
+                        }
+                    };
+
                     const batchDb = writeBatch(db);
                     batchDb.set(doc(db, `${ROOT_PATH}/houses`, row.houseId), {
-                        cycleNotes: nextCycleNotes
+                        cycleNotes: nextCycleNotes,
+                        cycleMeta: nextCycleMeta
                     }, { merge: true });
                     await batchDb.commit();
                     Utils.modal(null);
-                    Utils.toast("✅ Đã lưu ghi chú vụ!");
+                    Utils.toast("✅ Đã lưu điều chỉnh vụ!");
                 } catch (err) {
-                    Utils.toast("❌ Lỗi lưu ghi chú: " + err.message, "err");
+                    Utils.toast("❌ Lỗi lưu dữ liệu: " + err.message, "err");
                     btn.disabled = false;
                 }
             };
@@ -688,11 +819,12 @@ window.Report_Action = {
         if (!window._tempReportIsDirector) return;
         const rows = window._tempReportHouseRows || [];
         if (!rows.length) return Utils.toast("Chưa có dữ liệu năng suất!", "err");
-        let csv = '\uFEFF"Nhà","Vụ","Thời Gian","Số Lượng Phôi (bịch)","Số Lượng Nấm (kg)","Năng Suất (g/bịch)","So Sánh Nhà Cao Nhất (%)","Chênh Lệch (g/bịch)","Ghi Chú"\n';
+        let csv = '\uFEFF"Nhà","Vụ","Thời Gian","Số Lượng Phôi (bịch)","Số Lượng Nấm N1+N2 (kg)","Năng Suất (g/bịch)","So Sánh Nhà Cao Nhất (%)","Chênh Lệch (g/bịch)","Trạng Thái","Ghi Chú"\n';
         rows.forEach(r => {
             const timeLabel = r.firstHvTs
                 ? `${formatDateShort(r.firstHvTs)} - ${formatDateShort(r.lastHvTs)}`
                 : `Lên phôi ${formatDateShort(r.startTs)}`;
+            const statusStr = r.excluded ? 'Loại trừ' : (r.isAnomaly ? 'Lệch dữ liệu' : 'Hợp lệ');
             csv += [
                 toCSV(r.houseName),
                 toCSV(`Vụ ${r.cycleNo}`),
@@ -702,6 +834,7 @@ window.Report_Action = {
                 toCSV(r.yieldGramPerBag > 0 ? Math.round(r.yieldGramPerBag) : 0),
                 toCSV(r.vsBestPct !== null ? `${r.vsBestPct.toFixed(1)}%` : '--'),
                 toCSV(r.diffGram !== null ? Math.round(r.diffGram) : '--'),
+                toCSV(statusStr),
                 toCSV(r.note || '')
             ].join(',') + '\n';
         });
@@ -740,6 +873,7 @@ export const Report = {
         if (!isDirector) {
             window._tempReportNuoiSoi = [];
             window._tempReportHouseRows = [];
+            window._tempReportAllHouseRows = [];
             window._tempReportHR = null;
             c.innerHTML = '<div class="p-10 text-center text-red-500 font-bold text-sm">🔒 Khu vực báo cáo tổng hợp chỉ dành riêng cho Giám đốc.</div>';
             return;
@@ -751,6 +885,7 @@ export const Report = {
         const supplies = Array.isArray(data.supplies) ? data.supplies : [];
         const racks = Array.isArray(data.nuoisoi_A) ? data.nuoisoi_A : [];
         const harvestLogs = Array.isArray(data.harvest_logs) ? data.harvest_logs : [];
+        const products = Array.isArray(data.products) ? data.products : [];
         const employees = Array.isArray(data.employees) ? data.employees : [];
         const tasks = Array.isArray(data.tasks) ? data.tasks : [];
 
@@ -761,18 +896,28 @@ export const Report = {
         tasks.forEach(t => { if (t.time) hrMonthsSet.add(getMonthKey(t.time)); });
         const hrMonths = Array.from(hrMonthsSet).sort((a, b) => b.localeCompare(a));
 
-        // 1. Tính dữ liệu Năng suất (tất cả nhà & đầy đủ các vụ)
-        const houseReport = buildHouseCyclesReport(houses, supplies, harvestLogs);
+        // 1. Tính dữ liệu Năng suất (Nhóm 1 Nấm tươi + Nhóm 2 Phụ phẩm)
+        const houseReport = buildHouseCyclesReport(houses, supplies, harvestLogs, products);
+        window._tempReportAllHouseRows = houseReport.rows;
+
         let displayHouseRows = selectedHouseFilter === 'ALL'
             ? houseReport.rows.slice()
             : houseReport.rows.filter(r => r.houseId === selectedHouseFilter);
 
+        if (hideExcludedHouses) {
+            displayHouseRows = displayHouseRows.filter(r => !r.excluded);
+        }
+
         if (selectedHouseSort === 'YIELD_DESC') {
-            displayHouseRows.sort((a, b) => b.yieldGramPerBag - a.yieldGramPerBag);
+            displayHouseRows.sort((a, b) => {
+                const aScore = (a.excluded || a.isAnomaly) ? -1 : a.yieldGramPerBag;
+                const bScore = (b.excluded || b.isAnomaly) ? -1 : b.yieldGramPerBag;
+                return bScore - aScore;
+            });
         }
         window._tempReportHouseRows = displayHouseRows;
 
-        // 2. Tính dữ liệu Nuôi sợi (toàn bộ lịch sử)
+        // 2. Tính dữ liệu Nuôi sợi
         const allNuoiSoiStats = buildNuoiSoiStats(supplies, racks, houses);
         const filteredNuoiSoi = selectedNuoiSoiMonth === 'ALL'
             ? allNuoiSoiStats
@@ -794,34 +939,69 @@ export const Report = {
             const houseFilterOptions = `<option value="ALL" ${selectedHouseFilter === 'ALL' ? 'selected' : ''}>Tất cả nhà (${houseReport.rows.length} vụ)</option>` +
                 houseReport.prodHouses.map(h => `<option value="${h.id}" ${selectedHouseFilter === h.id ? 'selected' : ''}>${escapeHTML(h.name)}</option>`).join('');
 
-            const bestBanner = houseReport.bestRow
-                ? `<div class="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 flex justify-between items-center text-[11px]">
-                    <span class="font-bold text-amber-800">🏆 Cao nhất: <b>${escapeHTML(houseReport.bestRow.houseName)} - Vụ ${houseReport.bestRow.cycleNo}</b></span>
-                    <span class="font-black text-amber-700">${Math.round(houseReport.maxYieldGram)} g/bịch</span>
-                   </div>`
-                : '';
+            const summaryBanner = `
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div class="bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 flex justify-between items-center text-[11px]">
+                    <div>
+                        <div class="text-[9px] font-bold text-amber-600 uppercase">🏆 Nhà cao nhất (hợp lệ)</div>
+                        <div class="font-black text-amber-900">${houseReport.bestRow ? `${escapeHTML(houseReport.bestRow.houseName)} - Vụ ${houseReport.bestRow.cycleNo}` : '--'}</div>
+                    </div>
+                    <div class="text-right">
+                        <div class="text-sm font-black text-amber-700">${houseReport.maxYieldGram > 0 ? Math.round(houseReport.maxYieldGram) + ' g/bịch' : '--'}</div>
+                        <div class="text-[9px] text-amber-600">${houseReport.maxYieldGram > 0 ? (houseReport.maxYieldGram / 1000).toFixed(2) + ' kg/bịch' : ''}</div>
+                    </div>
+                </div>
+                <div class="bg-blue-50 border border-blue-200 rounded-xl px-3 py-2 flex justify-between items-center text-[11px]">
+                    <div>
+                        <div class="text-[9px] font-bold text-blue-600 uppercase">📊 Năng suất TB toàn trại</div>
+                        <div class="text-[10px] text-blue-800">Trên <b>${houseReport.validCount}</b> vụ hợp lệ${houseReport.anomalyCount > 0 ? ` • <span class="text-red-600 font-bold">loại ${houseReport.anomalyCount} vụ lệch</span>` : ''}</div>
+                    </div>
+                    <div class="text-right">
+                        <div class="text-sm font-black text-blue-700">${houseReport.weightedAvgGram > 0 ? Math.round(houseReport.weightedAvgGram) + ' g/bịch' : '--'}</div>
+                        <div class="text-[9px] text-blue-500">${houseReport.simpleAvgGram > 0 ? `TB cộng: ${Math.round(houseReport.simpleAvgGram)}g` : ''}</div>
+                    </div>
+                </div>
+            </div>`;
 
             const tableRowsHtml = displayHouseRows.length ? displayHouseRows.map(r => {
+                const cycleKeyEnc = encodeURIComponent(r.cycleKey);
                 const timeSub = r.firstHvTs
                     ? `${formatDateShort(r.firstHvTs)}–${formatDateShort(r.lastHvTs)}`
                     : `Phôi ${formatDateShort(r.startTs)}`;
 
+                let yieldHtml = '<span class="text-slate-300">--</span>';
                 let compareHtml = '<span class="text-slate-300">--</span>';
-                if (r.isBest) {
-                    compareHtml = `<div class="font-black text-amber-600">🏆 100%</div><div class="text-[9px] font-bold text-amber-500">Cao nhất</div>`;
-                } else if (r.vsBestPct !== null) {
-                    const colorCls = r.vsBestPct >= 85 ? 'text-green-600' : (r.vsBestPct >= 65 ? 'text-blue-600' : 'text-red-500');
-                    compareHtml = `<div class="font-black ${colorCls}">${r.vsBestPct.toFixed(1)}%</div><div class="text-[9px] text-slate-400">${Math.round(r.diffGram)}g</div>`;
+
+                if (r.excluded) {
+                    yieldHtml = `<div class="text-[10px] font-bold text-slate-400">Đã loại</div>`;
+                    compareHtml = `<span class="text-[9px] text-slate-400 italic">Không tính</span>`;
+                } else if (r.isAnomaly) {
+                    yieldHtml = `<button onclick="window.Report_Action.editCycleNote('${cycleKeyEnc}')" class="text-right">
+                        <div class="text-[10px] font-black text-red-600 bg-red-50 border border-red-200 px-1.5 py-0.5 rounded">⚠️ Lệch dữ liệu</div>
+                        <div class="text-[9px] text-slate-400 mt-0.5">${Math.round(r.yieldGramPerBag).toLocaleString()}g</div>
+                    </button>`;
+                    compareHtml = `<button onclick="window.Report_Action.editCycleNote('${cycleKeyEnc}')" class="text-[9px] text-blue-600 underline font-bold">Kiểm tra</button>`;
+                } else if (r.yieldGramPerBag > 0) {
+                    yieldHtml = `<div class="font-black text-blue-700">${Math.round(r.yieldGramPerBag)}g</div><div class="text-[9px] text-slate-400">${r.yieldKgPerBag.toFixed(2)}kg</div>`;
+                    if (r.isBest) {
+                        compareHtml = `<div class="font-black text-amber-600">🏆 100%</div><div class="text-[9px] font-bold text-amber-500">Cao nhất</div>`;
+                    } else if (r.vsBestPct !== null) {
+                        const colorCls = r.vsBestPct >= 85 ? 'text-green-600' : (r.vsBestPct >= 65 ? 'text-blue-600' : 'text-red-500');
+                        compareHtml = `<div class="font-black ${colorCls}">${r.vsBestPct.toFixed(1)}%</div><div class="text-[9px] text-slate-400">${Math.round(r.diffGram)}g</div>`;
+                    }
                 }
 
+                const rowBg = r.excluded ? 'bg-slate-50/70 opacity-60' : (r.isAnomaly ? 'bg-red-50/30' : (r.isBest ? 'bg-amber-50/40' : 'hover:bg-slate-50'));
+
                 return `
-                <tr class="border-b border-slate-100 ${r.isBest ? 'bg-amber-50/40' : 'hover:bg-slate-50'} align-top">
+                <tr class="border-b border-slate-100 ${rowBg} align-top">
                     <td class="p-2">
                         <div class="flex items-center gap-1">
                             <span class="font-black text-slate-800">${escapeHTML(r.houseName)}</span>
                             <span class="text-[9px] bg-indigo-50 text-indigo-700 font-bold px-1.5 py-0.5 rounded">Vụ ${r.cycleNo}</span>
-                            <button onclick="window.Report_Action.editCycleNote('${r.cycleKey}')" title="Ghi chú GĐ" class="text-[10px] ${r.note ? 'text-amber-500' : 'text-slate-300 hover:text-indigo-500'} ml-auto">
-                                <i class="fas fa-sticky-note"></i>
+                            ${r.manualSpawnQty > 0 ? '<span class="text-[8px] bg-blue-50 text-blue-600 px-1 rounded font-bold" title="Đã chỉnh SL phôi tay">Đã sửa</span>' : ''}
+                            <button onclick="window.Report_Action.editCycleNote('${cycleKeyEnc}')" title="Chi tiết / Sửa phôi / Ghi chú" class="text-[10px] ${r.note ? 'text-amber-500' : 'text-slate-300 hover:text-indigo-500'} ml-auto">
+                                <i class="fas fa-pen-to-square"></i>
                             </button>
                         </div>
                         <div class="text-[9px] text-slate-400 mt-0.5">${timeSub}</div>
@@ -829,11 +1009,7 @@ export const Report = {
                     </td>
                     <td class="p-2 text-right font-bold text-slate-700 whitespace-nowrap">${r.spawnQty > 0 ? r.spawnQty.toLocaleString() : '<span class="text-slate-300">--</span>'}</td>
                     <td class="p-2 text-right font-black text-green-700 whitespace-nowrap">${r.totalKg > 0 ? r.totalKg.toFixed(1) : '<span class="text-slate-300">0</span>'}</td>
-                    <td class="p-2 text-right whitespace-nowrap">
-                        ${r.yieldGramPerBag > 0
-                            ? `<div class="font-black text-blue-700">${Math.round(r.yieldGramPerBag)}g</div><div class="text-[9px] text-slate-400">${r.yieldKgPerBag.toFixed(2)}kg</div>`
-                            : '<span class="text-slate-300">--</span>'}
-                    </td>
+                    <td class="p-2 text-right whitespace-nowrap">${yieldHtml}</td>
                     <td class="p-2 text-right whitespace-nowrap">${compareHtml}</td>
                 </tr>`;
             }).join('') : `<tr><td colspan="5" class="p-6 text-center text-slate-400 italic">Chưa có dữ liệu sản xuất nhà</td></tr>`;
@@ -849,13 +1025,17 @@ export const Report = {
                             <option value="HOUSE" ${selectedHouseSort === 'HOUSE' ? 'selected' : ''}>Xếp theo Nhà & Vụ</option>
                             <option value="YIELD_DESC" ${selectedHouseSort === 'YIELD_DESC' ? 'selected' : ''}>Năng suất cao → thấp</option>
                         </select>
+                        ${houseReport.excludedCount > 0 ? `
+                        <button onclick="window.Report_Action.toggleHideExcluded()" class="text-[10px] font-bold px-2 py-1.5 rounded-lg border ${hideExcludedHouses ? 'bg-slate-50 text-slate-500 border-slate-200' : 'bg-orange-50 text-orange-700 border-orange-200'}">
+                            ${hideExcludedHouses ? `Hiện ${houseReport.excludedCount} vụ đã loại` : 'Ẩn vụ đã loại'}
+                        </button>` : ''}
                     </div>
                     <button onclick="window.Report_Action.exportHouseCSV()" class="text-[10px] font-bold bg-green-600 active:bg-green-700 text-white px-2.5 py-1.5 rounded-lg shadow-sm flex items-center gap-1">
                         <i class="fas fa-file-excel"></i> Excel
                     </button>
                 </div>
 
-                ${bestBanner}
+                ${summaryBanner}
 
                 <div class="bg-white rounded-2xl border border-indigo-200 shadow-sm overflow-hidden">
                     <div class="overflow-x-auto max-h-[65vh] overflow-y-auto">
@@ -873,7 +1053,7 @@ export const Report = {
                         </table>
                     </div>
                     <div class="px-3 py-1.5 bg-slate-50 border-t border-slate-100 text-[9px] text-slate-500 italic">
-                        * Năng suất = kg nấm / số bịch phôi. Bấm biểu tượng ghi chú ở từng vụ để thêm theo dõi riêng của Giám đốc.
+                        * SL Nấm chỉ gộp Nhóm 1 (Nấm tươi) + Nhóm 2 (Phụ phẩm), tự động loại bỏ Sơ chế & Vật tư. Các vụ vượt ${MAX_VALID_YIELD_GRAM.toLocaleString()}g/bịch tự động gắn nhãn Lệch dữ liệu.
                     </div>
                 </div>
             </div>`;
