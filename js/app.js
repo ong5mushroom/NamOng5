@@ -3,6 +3,7 @@ import { SX } from './modules/sx.js';
 import { THDG } from './modules/thdg.js';
 import { HR } from './modules/hr.js';
 import { NuoiSoi } from './modules/nuoisoi.js';
+import { Report } from './modules/report.js';
 import { Utils } from './utils.js';
 
 let currentUser = null;
@@ -110,6 +111,9 @@ const App = {
         if(mainContainer && !document.getElementById('view-nuoisoi')) {
             mainContainer.insertAdjacentHTML('beforeend', '<div id="view-nuoisoi" class="hidden"></div>');
         }
+        if(mainContainer && !document.getElementById('view-report')) {
+            mainContainer.insertAdjacentHTML('beforeend', '<div id="view-report" class="hidden"></div>');
+        }
         
         const navBar = document.querySelector('nav .flex');
         if(navBar && !document.querySelector('[data-tab="nuoisoi"]')) {
@@ -117,6 +121,10 @@ const App = {
             const teamBtn = document.querySelector('[data-tab="team"]');
             if(teamBtn) teamBtn.insertAdjacentHTML('beforebegin', nsBtnHTML);
             else navBar.insertAdjacentHTML('beforeend', nsBtnHTML);
+        }
+        if(navBar && !document.querySelector('[data-tab="report"]')) {
+            const rpBtnHTML = `<button class="nav-btn flex-1 flex-col items-center justify-center gap-1 text-slate-400 hover:text-indigo-600 transition" data-tab="report" style="display: none;"><i class="fas fa-chart-line text-lg mb-0.5"></i><span class="text-[9px] font-bold">Báo Cáo</span></button>`;
+            navBar.insertAdjacentHTML('beforeend', rpBtnHTML);
         }
 
         els.loginOverlay = document.getElementById('login-overlay');
@@ -132,7 +140,8 @@ const App = {
             sx: document.getElementById('view-sx'),
             th: document.getElementById('view-th'),
             nuoisoi: document.getElementById('view-nuoisoi'),
-            team: document.getElementById('view-team')
+            team: document.getElementById('view-team'),
+            report: document.getElementById('view-report')
         };
 
         try {
@@ -265,14 +274,21 @@ const App = {
             els.headerUser.innerText = currentUser.name;
             els.headerRole.innerText = (currentUser.role || 'Nhân viên').toUpperCase();
             
-            const isManager = ['admin', 'giám đốc', 'quản lý', 'tổ trưởng'].some(r => (currentUser.role || '').toLowerCase().includes(r));
-            const isAccountant = (currentUser.role || '').toLowerCase().includes('kế toán');
+            const roleLower = (currentUser.role || '').toLowerCase();
+            const isManager = ['admin', 'giám đốc', 'quản lý', 'tổ trưởng'].some(r => roleLower.includes(r));
+            const isAccountant = roleLower.includes('kế toán');
+            const isDirector = ['giám đốc', 'giam doc', 'admin'].some(r => roleLower.includes(r));
             
             if((isManager || isAccountant) && els.btnSettings) els.btnSettings.classList.remove('hidden');
             
             const nsBtn = document.querySelector('[data-tab="nuoisoi"]');
             if(nsBtn) {
                 nsBtn.style.display = isManager ? 'flex' : 'none';
+            }
+
+            const rpBtn = document.querySelector('[data-tab="report"]');
+            if(rpBtn) {
+                rpBtn.style.display = isDirector ? 'flex' : 'none';
             }
 
             Object.values(els.views).forEach(e => { if(e) e.classList.add('hidden'); });
@@ -297,7 +313,6 @@ const App = {
         }
     },
 
-    // ĐÂY LÀ HÀM TÔI ĐÃ LỠ TAY XÓA MẤT Ở LẦN TRƯỚC - NAY ĐÃ ĐƯỢC PHỤC HỒI
     render: () => {
         if(!currentUser) return;
         const v = els.views[currentTab];
@@ -307,6 +322,7 @@ const App = {
             if(currentTab === 'nuoisoi') NuoiSoi.render(appData, currentUser);
             if(currentTab === 'th') THDG.render(appData, currentUser);
             if(currentTab === 'team') HR.renderTeam(appData, currentUser);
+            if(currentTab === 'report') Report.render(appData, currentUser);
         }
     },
 
@@ -362,8 +378,9 @@ const App = {
                 if(tab==='nuoisoi') icon.classList.replace('text-slate-400','text-cyan-600');
                 if(tab==='th') icon.classList.replace('text-slate-400','text-orange-500');
                 if(tab==='team') icon.classList.replace('text-slate-400','text-purple-600');
+                if(tab==='report') icon.classList.replace('text-slate-400','text-indigo-600');
                 
-                Object.values(els.views).forEach(e => e.classList.add('hidden'));
+                Object.values(els.views).forEach(e => { if(e) e.classList.add('hidden'); });
                 if(els.views[tab]) els.views[tab].classList.remove('hidden');
                 currentTab = tab;
                 App.render();
