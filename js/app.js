@@ -8,11 +8,11 @@ import { Utils } from './utils.js';
 
 let currentUser = null;
 let currentTab = 'tasks';
-let appData = {}; 
-let isInitialLoad = { tasks: true, chat: true }; 
+let appData = {};
+let isInitialLoad = { tasks: true, chat: true };
 let loadedEmployees = []; // Biến bí mật lưu danh sách nhân viên và PIN
 
-const els = {}; 
+const els = {};
 
 const toCSV = (data) => `"${String(data || '').replace(/"/g, '""')}"`;
 
@@ -26,7 +26,7 @@ const escapeHTML = (str) => {
 const exportReport = async (reportType) => {
     try {
         Utils.toast("⏳ Đang xử lý dữ liệu...", "info");
-        let csv = "data:text/csv;charset=utf-8,\uFEFF"; 
+        let csv = "data:text/csv;charset=utf-8,\uFEFF";
         const now = new Date();
         const timeFileName = `${now.getDate()}_${now.getMonth()+1}_${now.getFullYear()}`;
         let fileName = "";
@@ -38,7 +38,7 @@ const exportReport = async (reportType) => {
         if (reportType === 'PHOI') {
             fileName = `BaoCao_KhoPhoi_${timeFileName}.csv`;
             csv += `"Ngày","Giờ","Loại","Mã Lô","Số Lượng","Từ (Nguồn)","Đến (Đích)","Ghi Chú","Người Thực Hiện"\n`;
-            
+
             const snap = await getDocs(collection(db, `${ROOT_PATH}/supplies`));
             snap.docs.map(d => d.data()).sort((a,b) => b.time - a.time).forEach(d => {
                 const date = new Date(d.time || Date.now());
@@ -56,7 +56,8 @@ const exportReport = async (reportType) => {
             csv += `"Ngày","Giờ","Loại","Chi Tiết","Tổng","Nguồn/Khách","Người Thực Hiện"\n`;
             const [hSnap, sSnap] = await Promise.all([getDocs(collection(db, `${ROOT_PATH}/harvest_logs`)), getDocs(collection(db, `${ROOT_PATH}/shipping`))]);
             let combined = [];
-            hSnap.forEach(d => combined.push({...d.data(), _type: 'NHAP'})); sSnap.forEach(d => combined.push({...d.data(), _type: 'XUAT'}));
+            hSnap.forEach(d => combined.push({...d.data(), _type: 'NHAP'}));
+            sSnap.forEach(d => combined.push({...d.data(), _type: 'XUAT'}));
             combined.sort((a,b) => b.time - a.time).forEach(d => {
                 const date = new Date(d.time || Date.now());
                 let details = d._type === 'NHAP' ? Object.entries(d.details||{}).map(([k,v])=>`${k}: ${v}kg`).join(', ') : (d.items||[]).map(i=>`${i.name} (${i.qty})`).join(', ');
@@ -85,10 +86,10 @@ const exportReport = async (reportType) => {
             const snap = await getDocs(collection(db, `${ROOT_PATH}/nuoisoi_A`));
             let dataList = snap.docs.map(d => ({id: d.id, ...d.data()}));
             dataList.sort((a,b) => a.id.localeCompare(b.id, 'en', {numeric: true}));
-            
+
             dataList.forEach(d => {
                 let bMap = d.batches || {};
-                if(d.batch && d.qty) bMap[d.batch] = (bMap[d.batch]||0) + Number(d.qty); 
+                if(d.batch && d.qty) bMap[d.batch] = (bMap[d.batch]||0) + Number(d.qty);
                 Object.entries(bMap).forEach(([code, q]) => {
                     if(q > 0) csv += [toCSV(d.id), toCSV(code), toCSV(q)].join(',') + "\n";
                 });
@@ -114,17 +115,21 @@ const App = {
         if(mainContainer && !document.getElementById('view-report')) {
             mainContainer.insertAdjacentHTML('beforeend', '<div id="view-report" class="hidden"></div>');
         }
-        
-        const navBar = document.querySelector('nav .flex');
-        if(navBar && !document.querySelector('[data-tab="nuoisoi"]')) {
-            const nsBtnHTML = `<button class="nav-btn flex-1 flex-col items-center justify-center gap-1 text-slate-400 hover:text-blue-600 transition" data-tab="nuoisoi" style="display: none;"><i class="fas fa-boxes text-lg mb-0.5"></i><span class="text-[9px] font-bold">Nuôi Sợi</span></button>`;
-            const teamBtn = document.querySelector('[data-tab="team"]');
+
+        // Bám đúng khung chứa của nút TEAM để chèn Nuôi Sợi & Báo Cáo độc lập cùng hàng
+        const teamBtn = document.querySelector('[data-tab="team"]');
+        const navContainer = teamBtn ? teamBtn.parentElement : document.querySelector('nav');
+
+        if(navContainer && !document.querySelector('[data-tab="nuoisoi"]')) {
+            const nsBtnHTML = `<button class="nav-btn flex-col items-center justify-center gap-1 text-slate-400 hover:text-blue-600 transition px-1" data-tab="nuoisoi" style="display: none;"><i class="fas fa-boxes text-lg mb-0.5 text-slate-400"></i><span class="text-[9px] font-bold uppercase whitespace-nowrap">Nuôi Sợi</span></button>`;
             if(teamBtn) teamBtn.insertAdjacentHTML('beforebegin', nsBtnHTML);
-            else navBar.insertAdjacentHTML('beforeend', nsBtnHTML);
+            else navContainer.insertAdjacentHTML('beforeend', nsBtnHTML);
         }
-        if(navBar && !document.querySelector('[data-tab="report"]')) {
-            const rpBtnHTML = `<button class="nav-btn flex-1 flex-col items-center justify-center gap-1 text-slate-400 hover:text-indigo-600 transition" data-tab="report" style="display: none;"><i class="fas fa-chart-line text-lg mb-0.5"></i><span class="text-[9px] font-bold">Báo Cáo</span></button>`;
-            navBar.insertAdjacentHTML('beforeend', rpBtnHTML);
+
+        if(navContainer && !document.querySelector('[data-tab="report"]')) {
+            const rpBtnHTML = `<button class="nav-btn flex-col items-center justify-center gap-1 text-slate-400 hover:text-indigo-600 transition px-1" data-tab="report" style="display: none;"><i class="fas fa-chart-line text-lg mb-0.5 text-slate-400"></i><span class="text-[9px] font-bold uppercase whitespace-nowrap">Báo Cáo</span></button>`;
+            if(teamBtn) teamBtn.insertAdjacentHTML('afterend', rpBtnHTML);
+            else navContainer.insertAdjacentHTML('beforeend', rpBtnHTML);
         }
 
         els.loginOverlay = document.getElementById('login-overlay');
@@ -152,14 +157,13 @@ const App = {
         }
 
         onAuthStateChanged(auth, (user) => {
-            if (user) { 
-                App.listenRealtime(); 
-            } 
-            else { 
+            if (user) {
+                App.listenRealtime();
+            } else {
                 signInAnonymously(auth).catch((e) => {
                     console.error("Lỗi ẩn danh:", e);
                     alert("Không thể kết nối máy chủ xác thực: " + e.message);
-                }); 
+                });
             }
         });
         App.bindEvents();
@@ -175,12 +179,12 @@ const App = {
                     snap.docChanges().forEach((change) => {
                         if (change.type === "added" && !snap.metadata.hasPendingWrites) {
                             if(tbl === 'tasks' || tbl === 'chat') {
-                                Utils.notifySound(); 
+                                Utils.notifySound();
                                 const d = change.doc.data();
                                 if (d.user !== currentUser?.name && d.by !== currentUser?.name) {
                                     const title = tbl === 'chat' ? `💬 ${d.user || 'Team'} nhắn tin` : '🔔 Cập nhật công việc';
                                     const body = d.message || d.title || 'Mở app để xem chi tiết';
-                                    
+
                                     Utils.toast(`${title}: ${body}`, "info");
 
                                     if (window.Notification && Notification.permission === "granted") {
@@ -199,13 +203,13 @@ const App = {
                         }
                     });
                 }
-                
+
                 appData[tbl] = snap.docs.map(d => ({ ...d.data(), id: d.id, _id: d.id }));
-                
+
                 if (tbl === 'employees' && els.loginOverlay && !els.loginOverlay.classList.contains('hidden')) {
                     const currentVal = els.userSelect.value;
-                    loadedEmployees = appData.employees || []; // Đồng bộ biến bảo mật
-                    els.userSelect.innerHTML = '<option value="">-- Chọn NV --</option>' + 
+                    loadedEmployees = appData.employees || [];
+                    els.userSelect.innerHTML = '<option value="">-- Chọn NV --</option>' +
                         loadedEmployees.map(e => `<option value="${e.id}">${escapeHTML(e.name)}</option>`).join('');
                     if(currentVal) els.userSelect.value = currentVal;
                 }
@@ -228,12 +232,12 @@ const App = {
             const uid = els.userSelect.value;
             const pin = els.pinInput.value;
             const manualName = document.getElementById('manual-name')?.value;
-            
-            if(manualName && (pin === '1234' || pin === '9999')) { 
-                currentUser = { _id: 'manual', name: manualName, role: 'admin' }; 
-                App.loginSuccess(); return; 
+
+            if(manualName && (pin === '1234' || pin === '9999')) {
+                currentUser = { _id: 'manual', name: manualName, role: 'admin' };
+                App.loginSuccess(); return;
             }
-            
+
             if(!uid) {
                 if(window.Utils && Utils.toast) Utils.toast("Chưa chọn nhân viên!", "err");
                 else alert("Vui lòng chọn tên nhân viên!");
@@ -241,7 +245,7 @@ const App = {
             }
 
             let emp = loadedEmployees.find(e => e.id === uid);
-            
+
             if(!emp) {
                 alert("Dữ liệu đang được đồng bộ, vui lòng chờ 2 giây rồi bấm Đăng Nhập lại!");
                 return;
@@ -250,13 +254,13 @@ const App = {
             const inputPin = String(pin).trim();
             const dbPin = String(emp.pin).trim();
 
-            if(inputPin !== dbPin) { 
-                els.pinInput.value = ''; 
+            if(inputPin !== dbPin) {
+                els.pinInput.value = '';
                 if(window.Utils && Utils.toast) Utils.toast("Sai mã PIN!", "err");
                 else alert("Mã PIN không chính xác!");
                 return;
             }
-            
+
             currentUser = { _id: uid, name: emp.name, role: emp.role || 'nhân viên' };
             App.loginSuccess();
 
@@ -273,14 +277,14 @@ const App = {
             els.loginOverlay.classList.add('hidden');
             els.headerUser.innerText = currentUser.name;
             els.headerRole.innerText = (currentUser.role || 'Nhân viên').toUpperCase();
-            
+
             const roleLower = (currentUser.role || '').toLowerCase();
             const isManager = ['admin', 'giám đốc', 'quản lý', 'tổ trưởng'].some(r => roleLower.includes(r));
             const isAccountant = roleLower.includes('kế toán');
             const isDirector = ['giám đốc', 'giam doc', 'admin'].some(r => roleLower.includes(r));
-            
+
             if((isManager || isAccountant) && els.btnSettings) els.btnSettings.classList.remove('hidden');
-            
+
             const nsBtn = document.querySelector('[data-tab="nuoisoi"]');
             if(nsBtn) {
                 nsBtn.style.display = isManager ? 'flex' : 'none';
@@ -300,7 +304,7 @@ const App = {
                 if(icon) icon.className = icon.className.replace(/text-\w+-\d+/g, 'text-slate-400');
                 if(b.getAttribute('data-tab') === currentTab) {
                     b.classList.add('active');
-                    if(currentTab==='tasks') icon.classList.replace('text-slate-400','text-blue-600');
+                    if(icon && currentTab==='tasks') icon.classList.replace('text-slate-400','text-blue-600');
                 }
             });
 
@@ -328,12 +332,12 @@ const App = {
 
     bindEvents: () => {
         els.loginBtn.onclick = (e) => App.login(e);
-        
+
         if (els.pinInput) {
             els.pinInput.addEventListener('keypress', function(e) {
-                if (e.key === 'Enter') { 
-                    e.preventDefault(); 
-                    App.login(e); 
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    App.login(e);
                 }
             });
         }
@@ -362,29 +366,36 @@ const App = {
                         document.getElementById('rp-3').onclick = () => exportReport('CHAM_CONG');
                         document.getElementById('rp-4').onclick = () => exportReport('CONG_VIEC');
                     }
-                    document.getElementById('btn-logout').onclick = () => { localStorage.removeItem('ong5_user'); window.location.reload(); }
+                    document.getElementById('btn-logout').onclick = () => { localStorage.removeItem('ong5_user'); window.location.reload(); };
                 }, 100);
             };
         }
+
         els.navBtns.forEach(btn => {
             btn.onclick = () => {
-                els.navBtns.forEach(b => { b.classList.remove('active'); b.querySelector('i').className = b.querySelector('i').className.replace(/text-\w+-\d+/g, 'text-slate-400'); });
+                els.navBtns.forEach(b => {
+                    b.classList.remove('active');
+                    const ic = b.querySelector('i');
+                    if(ic) ic.className = ic.className.replace(/text-\w+-\d+/g, 'text-slate-400');
+                });
                 btn.classList.add('active');
                 const icon = btn.querySelector('i');
                 const tab = btn.getAttribute('data-tab');
-                
-                if(tab==='tasks') icon.classList.replace('text-slate-400','text-blue-600');
-                if(tab==='sx') icon.classList.replace('text-slate-400','text-green-600');
-                if(tab==='nuoisoi') icon.classList.replace('text-slate-400','text-cyan-600');
-                if(tab==='th') icon.classList.replace('text-slate-400','text-orange-500');
-                if(tab==='team') icon.classList.replace('text-slate-400','text-purple-600');
-                if(tab==='report') icon.classList.replace('text-slate-400','text-indigo-600');
-                
+
+                if(icon) {
+                    if(tab==='tasks') icon.classList.replace('text-slate-400','text-blue-600');
+                    if(tab==='sx') icon.classList.replace('text-slate-400','text-green-600');
+                    if(tab==='nuoisoi') icon.classList.replace('text-slate-400','text-cyan-600');
+                    if(tab==='th') icon.classList.replace('text-slate-400','text-orange-500');
+                    if(tab==='team') icon.classList.replace('text-slate-400','text-purple-600');
+                    if(tab==='report') icon.classList.replace('text-slate-400','text-indigo-600');
+                }
+
                 Object.values(els.views).forEach(e => { if(e) e.classList.add('hidden'); });
                 if(els.views[tab]) els.views[tab].classList.remove('hidden');
                 currentTab = tab;
                 App.render();
-            }
+            };
         });
     }
 };
