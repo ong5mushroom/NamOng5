@@ -1,6 +1,8 @@
 import { addDoc, collection, db, ROOT_PATH, doc, updateDoc, increment, deleteDoc, writeBatch, getDocs } from '../config.js';
 import { Utils } from '../utils.js';
 
+const isMushroomYieldGroup = (group) => ['1', '2'].includes(String(group || '').trim());
+
 if (!window.showReceipt) {
     window.showReceipt = function(title, user, items, note, qrOrderCode = null) {
         const timeStr = new Date().toLocaleString('vi-VN');
@@ -49,7 +51,7 @@ if (!window.showReceipt) {
             }
         </style>
         `;
-        
+
         const overlay = document.createElement('div');
         overlay.id = 'receipt-overlay';
         overlay.className = 'fixed inset-0 bg-slate-900/80 z-[9999] flex items-center justify-center p-4 overflow-y-auto animate-fade-in';
@@ -85,24 +87,35 @@ window.THDG_Action = {
             } catch(e) { alert("Lỗi: "+e.message); }
         }
     },
-    delHarvest: async (id, detailsStr, area) => {
+    delHarvest: async (id, detailsStr, area, houseId = '') => {
         if(confirm("⚠️ Hủy phiếu Nhập này?\nSố lượng trong kho sẽ bị trừ đi tương ứng.")) {
             try {
                 const details = JSON.parse(decodeURIComponent(detailsStr));
                 const batch = writeBatch(db);
                 batch.delete(doc(db, `${ROOT_PATH}/harvest_logs`, id));
                 const pSnap = await getDocs(collection(db, `${ROOT_PATH}/products`));
-                let totalKg = 0;
+                let yieldKgToDeduct = 0;
+
                 Object.entries(details).forEach(([code, qty]) => {
+                    const q = Number(qty) || 0;
                     const pDoc = pSnap.docs.find(d => d.data().code === code);
-                    if(pDoc) batch.update(pDoc.ref, { stock: increment(-Number(qty)) });
-                    totalKg += Number(qty);
+                    if(pDoc) {
+                        batch.update(pDoc.ref, { stock: increment(-q) });
+                        if (isMushroomYieldGroup(pDoc.data().group)) {
+                            yieldKgToDeduct += q;
+                        }
+                    } else {
+                        yieldKgToDeduct += q;
+                    }
                 });
-                if(area && area !== 'MuaNgoai' && area !== 'Không rõ') {
+
+                const nonHouseAreas = ['MuaNgoai', 'Mua Ngoài', 'KHO_CHUNG', 'Kho Vật Tư / Sơ Chế', 'Không rõ', ''];
+                if(yieldKgToDeduct > 0 && !nonHouseAreas.includes(area || '')) {
                     const hSnap = await getDocs(collection(db, `${ROOT_PATH}/houses`));
-                    const hDoc = hSnap.docs.find(d => d.data().name === area);
-                    if(hDoc) batch.update(hDoc.ref, { totalYield: increment(-totalKg) });
+                    const hDoc = (houseId ? hSnap.docs.find(d => d.id === houseId) : null) || hSnap.docs.find(d => d.data().name === area);
+                    if(hDoc) batch.update(hDoc.ref, { totalYield: increment(-yieldKgToDeduct) });
                 }
+
                 await batch.commit(); Utils.toast("Đã hủy phiếu nhập và trừ kho!");
             } catch(e) { alert(e.message); }
         }
@@ -149,7 +162,7 @@ export const THDG = {
         const role = (user.role || '').toLowerCase();
         const isManager = ['admin', 'giám đốc', 'quản lý'].some(r => role.includes(r));
         let products = (Array.isArray(data.products) ? data.products : []).sort((a,b) => (a.name||'').localeCompare(b.name||''));
-        
+
         const harvestLogs = Array.isArray(data.harvest_logs) ? data.harvest_logs : [];
         const shippingLogs = Array.isArray(data.shipping) ? data.shipping : [];
         let combinedLogs = [];
@@ -159,10 +172,10 @@ export const THDG = {
 
         const renderProductList = () => {
              const groups = {
-                '1': { title: '🍄 NẤM TƯƠI', color: 'green', items: products.filter(p => String(p.group) === '1') },
-                '2': { title: '🍂 PHỤ PHẨM', color: 'orange', items: products.filter(p => String(p.group) === '2') },
-                '3': { title: '🏭 SƠ CHẾ', color: 'purple', items: products.filter(p => String(p.group) === '3') },
-                '4': { title: '🛠️ VẬT TƯ & KHÁC', color: 'blue', items: products.filter(p => !['1','2','3'].includes(String(p.group))) }
+                '1': { title: '🍄 NẤM TƯƠI (Tính năng suất)', color: 'green', items: products.filter(p => String(p.group) === '1') },
+                '2': { title: '🍂 PHỤ PHẨM (Tính năng suất)', color: 'orange', items: products.filter(p => String(p.group) === '2') },
+                '3': { title: '🏭 SƠ CHẾ (Không tính năng suất nhà)', color: 'purple', items: products.filter(p => String(p.group) === '3') },
+                '4': { title: '🛠️ VẬT TƯ & KHÁC (Không tính năng suất nhà)', color: 'blue', items: products.filter(p => !['1','2','3'].includes(String(p.group))) }
             };
             const renderRow = (p, color) => `<div class="bg-white p-2 rounded border border-slate-200 shadow-sm relative flex flex-col gap-1"><div class="flex justify-between items-start"><div class="flex items-center gap-1 overflow-hidden">${isManager ? `<button onclick="window.THDG_Action.delOne('${p.id}', '${p.name}')" class="text-red-400 hover:text-red-600 font-bold px-1 text-xs">×</button>` : ''}<span class="text-[11px] font-bold text-slate-700 truncate max-w-[100px]" title="${p.name}">${p.name}</span></div><span class="text-[10px] text-slate-400 font-bold whitespace-nowrap">Kho: <span id="stk-${p.code}" class="text-blue-600 font-black">${(p.stock||0).toLocaleString()}</span></span></div><input type="number" step="0.1" id="in-${p.code}" class="w-full p-1.5 text-center font-bold text-slate-700 border border-slate-200 rounded text-sm outline-none focus:border-${color}-500 bg-slate-50 transition placeholder:font-normal" placeholder="Nhập số lượng..."></div>`;
             const container = document.getElementById('product-groups-container');
@@ -180,7 +193,7 @@ export const THDG = {
             <div id="zone-harvest" class="animate-fade-in">
                 <div class="glass p-3 border-l-8 border-green-500 bg-green-50/30 shadow-sm rounded-r-xl">
                     <div class="flex justify-between items-center mb-3">
-                        <h3 class="font-black text-green-800 text-xs uppercase"><i class="fas fa-warehouse"></i> NHẬP SẢN LƯỢNG</h3>
+                        <h3 class="font-black text-green-800 text-xs uppercase"><i class="fas fa-warehouse"></i> NHẬP SẢN LƯỢNG & KHO</h3>
                         ${isManager ? `<div class="flex gap-2"><button onclick="window.THDG_Action.resetAll()" class="text-[9px] font-bold text-red-500 border border-red-200 bg-white px-2 py-1 rounded shadow-sm">RESET</button><button id="btn-add" class="text-[9px] font-bold text-green-600 border border-green-200 bg-white px-2 py-1 rounded shadow-sm">+ MÃ</button></div>` : ''}
                     </div>
                     <div class="space-y-3">
@@ -189,6 +202,7 @@ export const THDG = {
                             <select id="h-area" class="flex-1 p-2 rounded border border-green-200 text-xs font-bold bg-white outline-none">
                                 <option value="">-- Chọn Nguồn --</option>
                                 ${(data.houses||[]).map(h=>`<option value="${h.id}" data-name="${h.name}">${h.name}</option>`).join('')}
+                                <option value="KHO_CHUNG" data-name="Kho Vật Tư / Sơ Chế">Kho Vật Tư / Sơ Chế</option>
                                 <option value="MuaNgoai" data-name="Mua Ngoài">Mua Ngoài</option>
                             </select>
                         </div>
@@ -227,15 +241,15 @@ export const THDG = {
                         const icon = isImport ? '📥' : '📤';
                         const actionName = isImport ? 'NHẬP KHO' : 'XUẤT BÁN';
                         const target = isImport ? `Nguồn: ${l.area || 'Không rõ'}` : `Khách: ${l.customer || 'Khách lẻ'}`;
-                        let detailsStr = ''; let totalKg = 0;
+                        let detailsStr = ''; let totalSL = 0;
                         if(isImport && l.details) {
-                            const parts = []; Object.entries(l.details).forEach(([k,v]) => { const p = products.find(x => x.code === k); parts.push(`${p ? p.name : k}: ${v}`); totalKg += Number(v); }); detailsStr = parts.join(', ');
+                            const parts = []; Object.entries(l.details).forEach(([k,v]) => { const p = products.find(x => x.code === k); parts.push(`${p ? p.name : k}: ${v}`); totalSL += Number(v); }); detailsStr = parts.join(', ');
                         } else if (!isImport && l.items) {
-                            totalKg = l.items.reduce((sum, item) => sum + Number(item.qty||0), 0); detailsStr = l.items.map(i => `${i.name}: ${i.qty}`).join(', ');
+                            totalSL = l.items.reduce((sum, item) => sum + Number(item.qty||0), 0); detailsStr = l.items.map(i => `${i.name}: ${i.qty}`).join(', ');
                         }
                         const encodedData = encodeURIComponent(JSON.stringify(isImport ? l.details : l.items));
-                        const cancelAction = isImport ? `window.THDG_Action.delHarvest('${l.id}', '${encodedData}', '${l.area}')` : `window.THDG_Action.delShipping('${l.id}', '${encodedData}')`;
-                        
+                        const cancelAction = isImport ? `window.THDG_Action.delHarvest('${l.id}', '${encodedData}', '${l.area || ''}', '${l.houseId || ''}')` : `window.THDG_Action.delShipping('${l.id}', '${encodedData}')`;
+
                         let qrBtn = '';
                         if(!isImport) { qrBtn = `<button onclick="window.THDG_Action.showQR('${l.id}', '${l.customer || 'Khách lẻ'}')" class="text-amber-700 bg-amber-100 hover:bg-amber-200 px-1.5 py-0.5 rounded text-[9px] font-black shadow-sm mt-1 ml-2 inline-flex items-center gap-1"><i class="fas fa-qrcode"></i> MÃ QR</button>`; }
 
@@ -247,7 +261,7 @@ export const THDG = {
                                 <div class="text-[9px] text-slate-400 mt-1.5">NV: ${l.user || '--'} • ${new Date(l.time).toLocaleString('vi-VN')}</div>
                             </div>
                             <div class="text-right pl-3 border-l border-slate-100 flex flex-col justify-center items-end">
-                                <span class="block font-black text-lg ${color.split(' ')[0]}">${isImport ? '+' : '-'}${totalKg} <span class="text-[10px] font-normal">SL</span></span>
+                                <span class="block font-black text-lg ${color.split(' ')[0]}">${isImport ? '+' : '-'}${totalSL} <span class="text-[10px] font-normal">SL</span></span>
                                 ${isManager ? `<button onclick="${cancelAction}" class="text-slate-400 hover:text-red-500 text-[9px] font-bold underline mt-1">Hủy lệnh</button>` : ''}
                             </div>
                         </div>`;
@@ -255,9 +269,9 @@ export const THDG = {
                 </div>
             </div>
         </div>`;
-        
+
         renderProductList();
-        
+
         setTimeout(() => {
             const di = document.getElementById('h-date'); if(di) di.valueAsDate = new Date();
             const bIn = document.getElementById('btn-tab-in'), bOut = document.getElementById('btn-tab-out');
@@ -275,50 +289,85 @@ export const THDG = {
                 const aid = document.getElementById('h-area').value; const dVal = document.getElementById('h-date').value;
                 if(!dVal || !aid) return Utils.toast("Thiếu ngày hoặc nguồn!", "err");
                 try {
-                    const batch = writeBatch(db); let hasData = false; let totalKg = 0; let details = {};
-                    products.forEach(p => { 
-                        const el = document.getElementById(`in-${p.code}`); 
-                        if(el && Number(el.value) > 0) { 
-                            const q = Number(el.value); 
-                            if(p.id) { batch.update(doc(db, `${ROOT_PATH}/products`, p.id), {stock: increment(q)}); details[p.code] = q; totalKg += q; hasData = true; p.stock = (p.stock || 0) + q; const stockEl = document.getElementById(`stk-${p.code}`); if(stockEl) stockEl.innerText = p.stock.toLocaleString(); el.value = ''; }
-                        } 
+                    const batch = writeBatch(db);
+                    let hasData = false;
+                    let totalSL = 0;
+                    let yieldKg = 0; // Chỉ tính Nhóm 1 (Nấm tươi) + Nhóm 2 (Phụ phẩm)
+                    let details = {};
+
+                    products.forEach(p => {
+                        const el = document.getElementById(`in-${p.code}`);
+                        if(el && Number(el.value) > 0) {
+                            const q = Number(el.value);
+                            if(p.id) {
+                                batch.update(doc(db, `${ROOT_PATH}/products`, p.id), {stock: increment(q)});
+                                details[p.code] = q;
+                                totalSL += q;
+                                if (isMushroomYieldGroup(p.group)) {
+                                    yieldKg += q;
+                                }
+                                hasData = true;
+                                p.stock = (p.stock || 0) + q;
+                                const stockEl = document.getElementById(`stk-${p.code}`);
+                                if(stockEl) stockEl.innerText = p.stock.toLocaleString();
+                                el.value = '';
+                            }
+                        }
                     });
-                    if(hasData) { 
-                        const aname = document.getElementById('h-area').options[document.getElementById('h-area').selectedIndex].getAttribute('data-name'); 
-                        batch.set(doc(collection(db, `${ROOT_PATH}/harvest_logs`)), { area: aname, details, total: totalKg, user: user.name, time: new Date(dVal).setHours(12) }); 
-                        if(aid !== 'MuaNgoai' && aid.length > 3) batch.update(doc(db, `${ROOT_PATH}/houses`, aid), { totalYield: increment(totalKg) });
-                        await batch.commit(); Utils.toast(`✅ Đã lưu ${totalKg} SL!`); 
+
+                    if(hasData) {
+                        const isRealHouse = aid !== 'MuaNgoai' && aid !== 'KHO_CHUNG' && aid.length > 3;
+                        const aname = document.getElementById('h-area').options[document.getElementById('h-area').selectedIndex].getAttribute('data-name');
+
+                        batch.set(doc(collection(db, `${ROOT_PATH}/harvest_logs`)), {
+                            area: aname,
+                            houseId: isRealHouse ? aid : '',
+                            details,
+                            total: totalSL,
+                            yieldKg: yieldKg,
+                            user: user.name,
+                            time: new Date(dVal).setHours(12)
+                        });
+
+                        // Chỉ cộng vào sản lượng nhà trồng khi có sản lượng nấm thật (Nhóm 1 + Nhóm 2)
+                        if(isRealHouse && yieldKg > 0) {
+                            batch.update(doc(db, `${ROOT_PATH}/houses`, aid), { totalYield: increment(yieldKg) });
+                        }
+
+                        await batch.commit();
+                        Utils.toast(yieldKg > 0 ? `✅ Đã lưu ${yieldKg.toLocaleString()} kg nấm (Tổng ${totalSL.toLocaleString()} SL)!` : `✅ Đã lưu kho ${totalSL.toLocaleString()} SL (không cộng sản lượng nhà)!`);
 
                         // XUẤT PHIẾU NHẬP
                         setTimeout(() => {
-                            if(confirm("Bạn có muốn xuất PHIẾU NHẬP KHO NẤM TƯƠI không?")) {
-                                let items = [{ label: "Nguồn thu", value: aname }];
-                                Object.entries(details).forEach(([k,v]) => { const pName = products.find(x=>x.code===k)?.name || k; items.push({ label: pName, value: `${v.toLocaleString()} kg` }); });
-                                items.push({ label: "TỔNG CỘNG", value: `${totalKg.toLocaleString()} kg` });
-                                window.showReceipt("PHIẾU NHẬP KHO NẤM TƯƠI", user.name, items, "Kiểm tra chất lượng trước khi nhập kho.");
+                            if(confirm("Bạn có muốn xuất PHIẾU NHẬP KHO không?")) {
+                                let items = [{ label: "Nguồn nhập", value: aname }];
+                                Object.entries(details).forEach(([k,v]) => {
+                                    const pObj = products.find(x=>x.code===k);
+                                    const unit = isMushroomYieldGroup(pObj?.group) ? 'kg' : 'SL';
+                                    items.push({ label: pObj?.name || k, value: `${v.toLocaleString()} ${unit}` });
+                                });
+                                if (yieldKg > 0) items.push({ label: "TỔNG NẤM (N1+N2)", value: `${yieldKg.toLocaleString()} kg` });
+                                if (totalSL !== yieldKg) items.push({ label: "TỔNG SỐ LƯỢNG", value: `${totalSL.toLocaleString()} SL` });
+                                window.showReceipt("PHIẾU NHẬP KHO", user.name, items, "Kiểm tra chất lượng trước khi nhập kho.");
                             }
                         }, 300);
                     } else { Utils.toast("Chưa nhập số!", "err"); }
                 } catch(err) { alert("Lỗi lưu: " + err.message); }
             };
-            
-            let cart=[]; 
+
+            let cart=[];
             const upC=()=>{ document.getElementById('cart-list').innerHTML=cart.map((i,x)=>`<div class="flex justify-between items-center bg-slate-50 p-2 rounded-lg border border-slate-100 shadow-sm"><div class="text-[11px]"><div class="font-bold text-slate-700">${i.name}</div><div class="text-slate-500">${i.qty} x ${i.price.toLocaleString()}</div></div><div class="flex items-center gap-3"><span class="font-bold text-orange-600">${(i.qty*i.price).toLocaleString()}</span><button onclick="document.getElementById('d-${x}').click()" class="text-red-400 hover:text-red-600 font-bold px-1 text-base">×</button></div><button id="d-${x}" class="hidden"></button></div>`).join(''); document.getElementById('cart-total').innerText=cart.reduce((a,b)=>a+b.qty*b.price,0).toLocaleString()+'đ'; cart.forEach((_,i)=>document.getElementById(`d-${i}`).onclick=()=>{cart.splice(i,1);upC()}) };
-            
-            // --- TÍNH NĂNG CHẶN XUẤT ÂM KHO KHI THÊM VÀO GIỎ ---
-            document.getElementById('btn-add-cart').onclick = () => { 
-                const s = document.getElementById('s-prod'); 
+
+            document.getElementById('btn-add-cart').onclick = () => {
+                const s = document.getElementById('s-prod');
                 const reqQty = Number(document.getElementById('s-qty').value);
-                
+
                 if (s.value && reqQty > 0) {
                     const pCode = s.value;
                     const p = products.find(x => x.code === pCode);
                     const currentStock = p ? (p.stock || 0) : 0;
-                    
-                    // Tính tổng số lượng sản phẩm này đang nằm chờ trong giỏ hàng
                     const qtyInCart = cart.filter(i => i.code === pCode).reduce((sum, i) => sum + i.qty, 0);
-                    
-                    // KIỂM TRA CHẶN XUẤT ÂM KHO
+
                     if (reqQty + qtyInCart > currentStock) {
                         alert(`❌ CẢNH BÁO: KHO KHÔNG ĐỦ HÀNG!\n\nSản phẩm: ${p.name}\nTồn kho hiện tại: ${currentStock}\nĐã có trong giỏ: ${qtyInCart}\nBạn đang xuất quá số lượng cho phép.`);
                         return Utils.toast("Vượt quá số lượng tồn kho!", "err");
@@ -329,32 +378,32 @@ export const THDG = {
                         name: s.options[s.selectedIndex].getAttribute('data-name'),
                         qty: reqQty,
                         price: Number(document.getElementById('s-price').value)
-                    }); 
-                    upC(); 
+                    });
+                    upC();
                     document.getElementById('s-qty').value = '';
                 } else {
                     Utils.toast("Vui lòng nhập sản phẩm và số lượng > 0!", "err");
                 }
             };
-            
-            document.getElementById('btn-save-sell').onclick=async()=>{ 
-                if(cart.length){ 
+
+            document.getElementById('btn-save-sell').onclick=async()=>{
+                if(cart.length){
                     const customerName = document.getElementById('s-cust').value || 'Khách lẻ';
-                    const batch = writeBatch(db); 
+                    const batch = writeBatch(db);
                     const orderRef = doc(collection(db, `${ROOT_PATH}/shipping`));
                     const totalAmount = cart.reduce((a,b)=>a+b.qty*b.price,0);
-                    const savedCart = [...cart]; 
+                    const savedCart = [...cart];
 
-                    batch.set(orderRef, { customer: customerName, items: cart, total: totalAmount, user: user.name, time: Date.now() }); 
-                    
+                    batch.set(orderRef, { customer: customerName, items: cart, total: totalAmount, user: user.name, time: Date.now() });
+
                     cart.forEach(i=>{
                         const p=products.find(x=>x.code===i.code);
                         if(p && p.id) {
                             batch.update(doc(db,`${ROOT_PATH}/products`,p.id),{stock:increment(-i.qty)}); p.stock = (p.stock || 0) - i.qty;
                             const stockEl = document.getElementById(`stk-${p.code}`); if(stockEl) stockEl.innerText = p.stock.toLocaleString();
                         }
-                    }); 
-                    await batch.commit(); Utils.toast("✅ Đã xuất bán thành công!"); 
+                    });
+                    await batch.commit(); Utils.toast("✅ Đã xuất bán thành công!");
 
                     setTimeout(() => {
                         if(confirm("Bạn có muốn xuất HÓA ĐƠN BÁN HÀNG không?")) {
@@ -367,8 +416,8 @@ export const THDG = {
                         }
                     }, 300);
 
-                    cart=[]; upC(); document.getElementById('s-cust').value=''; 
-                } else {Utils.toast("Giỏ trống!","err")} 
+                    cart=[]; upC(); document.getElementById('s-cust').value='';
+                } else {Utils.toast("Giỏ trống!","err")}
             };
         }, 300);
     }
